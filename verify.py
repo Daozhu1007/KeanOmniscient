@@ -6,8 +6,10 @@ requests are made and no production data is touched.
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from runpy import run_module
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import omniscient
 from catalog import Catalog, CatalogError, Page, Reply, utcnow
@@ -47,8 +49,9 @@ def main():
         db = Path(folder) / "verify.sqlite3"
         store = Store(db)
         scope = {"terms": ["2027SPW"], "subjects": ["CPS"], "locations": []}
-        t0 = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="milliseconds")
-        t1 = utcnow()
+        now = datetime.now(timezone.utc)
+        t0 = (now - timedelta(minutes=5)).isoformat(timespec="milliseconds")
+        t1 = (now - timedelta(minutes=1)).isoformat(timespec="milliseconds")
 
         # 1. Filter after ranking: a section that is now full must not appear as open.
         scan = store.start(scope)
@@ -65,19 +68,26 @@ def main():
         # 2. Pulse emits for an open+waitlist-only change, with direction tags.
         first = store.start(scope, kind="pulse")
         second = store.start(scope, kind="pulse")
-        third = store.start(scope, kind="pulse")
-        store.record_pulse(first, scope, pulse_page(t0, 10, 5, 5))
-        count = store.record_pulse(second, scope, pulse_page(t1, 10, 5, 6))
-        unchanged = store.record_pulse(third, scope, pulse_page(utcnow(), 10, 5, 6))
+        store.record_pulse(first, scope, pulse_page(t0, 10, 5, 5), 2)
+        count = store.record_pulse(second, scope, pulse_page(t1, 10, 5, 6), 2)
+        pulse_catalog = SimpleNamespace(requests=7)
+
+        def pulse_with_retry(scope):
+            pulse_catalog.requests += 3
+            return pulse_page(utcnow(), 10, 5, 6), {}
+
+        pulse_catalog.pulse = pulse_with_retry
+        failed, _ = omniscient.pulse_round(store, pulse_catalog, scope, 300)
         events = store.events(section="")
         wait_events = [event for event in store.events(limit=20) if "SCOPE PULSE" in event["name"]]
         latest_pulse_event = wait_events[0] if wait_events else None
-        check("pulse detects waitlist-only change", count == 1 and unchanged == 0 and len(events) >= 1)
+        check("pulse detects waitlist-only change", count == 1 and len(events) >= 1)
         check("pulse tags have direction", latest_pulse_event is not None
               and "pulse_wait_up" in latest_pulse_event["tags"]
               and "open_and_waitlisted" in latest_pulse_event["changes"])
-        scans = {item["id"]: item for item in store.scans()}
-        check("pulse event count is real", scans[second]["events"] == 1 and scans[third]["events"] == 0)
+        latest_pulse, changed_pulse = store.scans(limit=2)
+        check("pulse event count is real", changed_pulse["events"] == 1 and latest_pulse["events"] == 0)
+        check("pulse stores actual requests", failed == 0 and latest_pulse["requests"] == 3)
 
         # 3. A cooldown earned in one scope gates every channel.
         other = {"terms": ["2027SP"], "subjects": [], "locations": []}
@@ -143,12 +153,13 @@ def main():
             conn.execute("UPDATE scans SET retry_at = NULL")
         store.watch_add("B", "2027SPW")
         observed = []
-        catalog = SimpleNamespace(gap=2.0)
+        catalog = SimpleNamespace(gap=5.0)
         original_pulse = omniscient.pulse_round
         original_watch = omniscient.watch_round
         calls = []
 
         def fake_pulse(store_arg, catalog_arg, scope_arg, interval):
+            check("observe uses the experiment pulse scope", scope_arg == scope)
             observed.append(("pulse", catalog_arg, interval))
             return 0, interval
 
@@ -172,8 +183,8 @@ def main():
         try:
             try:
                 omniscient.observe(store, catalog, SimpleNamespace(
-                    terms=["2027SPW"], subjects=[], locations=[],
-                    sweep_interval=0, pulse_interval=60, watch_interval=60, gap=2))
+                    terms=["2027SPW"], subjects=["CPS"], locations=[],
+                    sweep_interval=0, pulse_interval=300, watch_interval=120, gap=5))
             except KeyboardInterrupt:
                 pass
         finally:
@@ -184,10 +195,55 @@ def main():
         check("observe shares one catalog", [item[0] for item in observed] == ["pulse", "watch"]
               and all(item[1] is catalog for item in observed), str(observed))
 
-        # 7. TUI keeps the selected section across a refresh and scrolls to it.
+        # 7. Ctrl+C finalizes an active scan, closes the session and releases the lock.
+        cli = ["omniscient.py", "--db", str(db)]
+        with (
+            patch("sys.argv", [*cli, "observe", "--term", "2027SPW"]),
+            patch("requests.Session.request", side_effect=KeyboardInterrupt),
+            patch("requests.Session.close") as close,
+        ):
+            try:
+                run_module("omniscient", run_name="__main__")
+            except SystemExit as exc:
+                exit_code = exc.code
+            else:
+                exit_code = None
+        interrupted = store.scans(limit=1)[0]
+        with omniscient.collector_lock(db):
+            check("observe exits cleanly on Ctrl+C", exit_code == 130 and close.call_count == 1
+                  and interrupted["status"] == "error" and interrupted["error"] == "Collector stopped"
+                  and not store.state()["running"])
+
+        # 8. An access denial ends every continuous mode after the failed request.
+        for command, options, kind in (
+            ("collect", ["--term", "2027SPW", "--rounds", "0"], "sweep"),
+            ("pulse", ["--term", "2027SPW", "--rounds", "0"], "pulse"),
+            ("watch", ["--poll", "--rounds", "0"], "watch"),
+            ("observe", ["--term", "2027SPW"], "sweep"),
+        ):
+            headers = {"Retry-After": "60"} if command == "observe" else {}
+            reply = SimpleNamespace(status_code=403, headers=headers)
+            with (
+                patch("sys.argv", [*cli, command, *options]),
+                patch("requests.Session.request", return_value=reply) as request,
+                patch.object(omniscient, "sleep", side_effect=AssertionError("waited after access denial")),
+            ):
+                exit_code = omniscient.main()
+            rejected = store.scans(limit=1)[0]
+            check(f"{command} stops on HTTP 403", exit_code == 1 and request.call_count == 1
+                  and rejected["kind"] == kind and rejected["status"] == "error"
+                  and rejected["requests"] == 1 and rejected["error"] == "Public catalog HTTP 403"
+                  and bool(rejected["retry_at"]) == bool(headers))
+
+        # 9. TUI displays all event times and keeps the selected section visible.
         from terminal import Console
 
         console = Console(db, color=False, width=120, height=40)
+        console.rows = full_rows
+        detail = "\n".join(console.detail_frame())
+        written_at = store.events(section="A", limit=1)[0]["created_at"]
+        check("TUI detail renders event timestamps", f"OBS {t1[:19]}" in detail
+              and f"PREV {t0[:19]}" in detail and f"WRT {written_at[:19]}" in detail)
         console.rows = [row(name, utcnow()) for name in ("A", "B", "C")]
         console.selected = 1
         shifted = [row(name, utcnow()) for name in ("B", "C", "A")]

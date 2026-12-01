@@ -1,6 +1,6 @@
 # KeanOmniscient
 
-公开教学班目录的本地观测终端。三条观测通道写同一个 SQLite：全量扫描（sweep）提供逐班底账，范围脉冲（pulse）用一次请求看全校计数，关注列表（watch）对指定教学班定向轮询。终端直接读库，不经过 Web 后端，也不发送目录请求。
+公开教学班目录的本地观测终端。全量扫描（sweep）提供逐班底账，范围脉冲（pulse）记录范围计数，关注列表（watch）定向轮询指定教学班。三条通道写入同一个 SQLite，终端直接读库。
 
 ## 启动
 
@@ -32,26 +32,25 @@ python omniscient.py serve
 三条通道现在可以留在**同一个进程**里跑，共享一个访客会话、一个请求节奏和一份冷却状态：
 
 ```powershell
-python omniscient.py observe --term 2027SPW --subject CPS ^
-  --sweep-interval 1800 --pulse-interval 300 --watch-interval 120 --gap 2
+python omniscient.py observe --term 2027SPW --subject CPS --sweep-interval 1800 --pulse-interval 300 --watch-interval 120
 ```
 
 `observe` 串行调度三条通道，不并发、不缩短 `--gap`。通道最短间隔为扫描 300 秒、脉冲 60 秒、关注 60 秒；`0` 表示禁用该通道。要求至少一个 `--term` 才能启用扫描或脉冲，关注通道从关注列表读取。冷却是**全局**的：任一范围的 `Retry-After` 或失败退避会阻塞所有通道，换范围不能绕过。单独跑 `collect` / `pulse` / `watch` 仍然可用，但同一数据库同一时间只接受一个采集进程。
 
-`--gap` 是相邻目录请求的最小秒数，默认 2，最低 1。`--rounds 0` 持续运行，`Ctrl+C` 停止。四次成功响应只说明当前节奏可用，不构成长期频率保证；请保持保守间隔。
+`--gap` 是相邻目录请求的最小间隔，默认 5 秒，最低 1 秒。`collect`、`pulse` 和 `watch` 使用 `--rounds 0` 持续运行。目录明确拒绝访问时，采集进程记录失败并以退出码 `1` 结束，`observe` 会停止所有通道。
 
 ## 三条观测通道
 
 **全量扫描**逐页提交。每读到一页就写入该页的教学班观测，并立刻与本机已知的同一教学班上一次取值比较，生成事件。不必等完整扫描结束。跨页重复 `section_id` 会在提交前中止扫描，不会写进半份快照。
 
 ```powershell
-python omniscient.py collect --term 2027SP --term 2027SPW --rounds 0 --interval 300 --gap 2
+python omniscient.py collect --term 2027SP --term 2027SPW --rounds 0 --interval 300
 ```
 
-**范围脉冲**只取第一页，记录该范围的 `TotalItems`、`OpenSections`、`OpenAndWaitlisted` 和分面计数。一次请求，适合分钟级轮询。三个计数任一变化都会生成事件，标签区分升/降，事件计数按实际写入记录。
+**范围脉冲**先请求访客令牌，再取第一页，记录该范围的 `TotalItems`、`OpenSections`、`OpenAndWaitlisted` 和分面计数。SQLite 的 `scans.requests` 与 CLI 都记录实际请求次数，包括连接重试。三个计数任一变化都会生成事件，标签区分升/降，事件计数按实际写入记录。
 
 ```powershell
-python omniscient.py pulse --term 2027SPW --subject CPS --rounds 0 --interval 300 --gap 2
+python omniscient.py pulse --term 2027SPW --subject CPS --rounds 0 --interval 300
 ```
 
 **关注列表**用公开搜索的 `keyword` 条件按教学班名定向查询。一轮 = 1 次访客令牌请求 + 每个班 1 次定向请求（旧实现是每个班重新取令牌，请求数翻倍）。行内脏字段现在会写入 `anomalies` 并在输出里显示。
@@ -59,7 +58,7 @@ python omniscient.py pulse --term 2027SPW --subject CPS --rounds 0 --interval 30
 ```powershell
 python omniscient.py watch --add 'CPS*3962*W01' --term 2027SPW
 python omniscient.py watch --list
-python omniscient.py watch --poll --rounds 0 --interval 120 --gap 2
+python omniscient.py watch --poll --rounds 0 --interval 120
 ```
 
 ## 数据语义
@@ -84,13 +83,29 @@ python omniscient.py doctor --repair
 
 ## 12 月 2 日真实观测实验
 
-[温州肯恩大学公告](https://www.wku.edu.cn/en/node/5738)（2026-11-23）确认：2027 冬春选课于北京时间 11 月 25 日 06:00 至 12 月 2 日 08:59 临时关闭，12 月 2 日 09:00 重新开放；关闭期间学院可调整选课限制和候补，公告附调整清单。清单中的 `2027SPW·CPS 3962/4150/4222`（移除 CPS 学生限制）等班级适合窄范围观测。
+2027 冬春选课从北京时间 2026 年 11 月 25 日 06:00 暂停至 12 月 2 日 08:59，09:00 重开。`2027SPW` 的 `CPS 3962`、`CPS 4150` 和 `CPS 4222` 所有班级均在限制调整清单中。[温州肯恩大学公告](https://www.wku.edu.cn/en/node/5738)
 
-建议实验：12 月 2 日 08:30 BJT 起用 `observe` 以 `--gap 2 --pulse-interval 300 --watch-interval 120 --sweep-interval 0` 运行到 09:30 BJT，只对 `2027SPW·CPS` 做脉冲，对公告中的少量班级做关注轮询；观察 `status`、`waitlisted`、`available` 是否在开放边界出现可见变化。只在公开目录允许的范围和保守频率下取样，不提高并发。
+实验窗口为北京时间 08:30–09:30。脉冲每 300 秒采样 `2027SPW·CPS`，关注通道每 120 秒轮询这三个课程的 `W01` 班，观察 `status`、`waitlisted` 和 `available`。用独立实验库固定关注名单，启动前用 `watch --list` 确认仅有下列三班。
+
+```powershell
+$experimentDb = 'data/experiment-2026-12-02.sqlite3'
+foreach ($experimentSection in @('CPS*3962*W01', 'CPS*4150*W01', 'CPS*4222*W01')) {
+    python omniscient.py --db $experimentDb watch --add $experimentSection --term 2027SPW
+}
+python omniscient.py --db $experimentDb watch --list
+```
+
+08:30 在前台启动单个采集进程，禁用全量扫描，相邻请求至少间隔 5 秒。
+
+```powershell
+python omniscient.py --db data/experiment-2026-12-02.sqlite3 observe --term 2027SPW --subject CPS --sweep-interval 0 --pulse-interval 300 --watch-interval 120 --gap 5
+```
+
+09:30 在同一窗口按 `Ctrl+C`，进程以退出码 `130` 结束。中断时正在采集的一轮记为 `error`，已提交的观测保留。退出后可用 `python omniscient.py --db data/experiment-2026-12-02.sqlite3 doctor` 检查库完整性。
 
 ## 边界
 
-采集器使用公开课程搜索页签发的临时访客会话，串行请求，默认相邻请求至少 2 秒。保存教学班标识、学期、课程名、地点、目录状态、席位计数、观测时间、范围计数和异常记录。原始响应与会话凭据只在进程内处理。
+采集器使用公开课程搜索页签发的临时访客会话，串行请求。保存教学班标识、学期、课程名、地点、目录状态、席位计数、观测时间、范围计数和异常记录。原始响应与会话凭据只在进程内处理。
 
 公开目录没有源侧事务时间，所有时间都是本机收到响应的时间；相互抵消的注册/退选不可见。目录 `Available` 与 `Capacity - Enrolled` 可能不一致，两者分别保存。终端只读本地 SQLite，只绑定回环地址的 Web 视图同样只读。
 

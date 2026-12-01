@@ -23,7 +23,7 @@ SEARCH = ORIGIN + "/Student/Courses/Search"
 SEARCH_CRITERIA = ORIGIN + "/Student/Courses/PostSearchCriteria"
 ADVANCED_SEARCH = ORIGIN + "/Student/Courses/GetCatalogAdvancedSearch"
 PAGE_SIZE = 30
-DEFAULT_REQUEST_GAP_SECONDS = 2.0
+DEFAULT_REQUEST_GAP_SECONDS = 5.0
 MIN_REQUEST_GAP_SECONDS = 1.0
 
 
@@ -360,7 +360,7 @@ class Catalog:
         return list(rows.values()), pages, anomalies
 
     def pulse(self, scope):
-        """One request for scope-level counts: cheap enough for minute-level polling."""
+        """Fetch a guest token and the first page for scope-level counts."""
         headers = self.guest_headers(scope)
         page = self.fetch_page(scope, headers, 1, strict=False)
         return page, headers

@@ -106,6 +106,8 @@ def collect_round(store, catalog, scope, interval):
         delay = failure_delay(interval, exc)
         retry_at = retry_stamp(delay) if (not exc.halt or exc.retry_after) else None
         store.fail(scan, str(exc), catalog.requests - initial_requests, retry_at)
+        if exc.halt:
+            raise
         print(f"  {exc}" + (f" - cooldown until {retry_at}" if retry_at else ""), flush=True)
         return 1, delay
     except BaseException:
@@ -136,17 +138,20 @@ def pulse_round(store, catalog, scope, interval):
     initial_requests = catalog.requests
     try:
         page, _ = catalog.pulse(scope)
-        events = store.record_pulse(scan, scope, page)
+        requests = catalog.requests - initial_requests
+        events = store.record_pulse(scan, scope, page, requests)
         meta = page.meta
         print(f"pulse {scan} - {scope} - items={meta['total_items']} "
               f"open={meta['open_sections']} open+waitlist={meta['open_and_waitlisted']} "
-              f"rtt={page.timing['rtt_ms']}ms events={events} requests={catalog.requests - initial_requests}",
+              f"rtt={page.timing['rtt_ms']}ms events={events} requests={requests}",
               flush=True)
         return 0, interval
     except CatalogError as exc:
         delay = failure_delay(interval, exc)
         retry_at = retry_stamp(delay) if (not exc.halt or exc.retry_after) else None
         store.fail(scan, str(exc), catalog.requests - initial_requests, retry_at)
+        if exc.halt:
+            raise
         print(f"  {exc}" + (f" - cooldown until {retry_at}" if retry_at else ""), flush=True)
         return 1, delay
     except BaseException:
@@ -201,6 +206,8 @@ def watch_round(store, catalog, interval):
         delay = failure_delay(interval, exc)
         retry_at = retry_stamp(delay) if (not exc.halt or exc.retry_after) else None
         store.fail(scan, str(exc), catalog.requests - initial_requests, retry_at)
+        if exc.halt:
+            raise
         print(f"  {exc}" + (f" - cooldown until {retry_at}" if retry_at else ""), flush=True)
         return 1, delay
     except BaseException:

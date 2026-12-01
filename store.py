@@ -344,7 +344,7 @@ class Store:
                             retry_at = ?, heartbeat_at = ? WHERE id = ? AND status = 'running'""",
                          (utcnow(), message, requests, retry_at, utcnow(), scan))
 
-    def record_pulse(self, scan, scope, page):
+    def record_pulse(self, scan, scope, page, requests):
         """Store one aggregate sample and emit an event for every changed counter.
 
         All three counters are comparable, including open+waitlist (previously a
@@ -386,7 +386,7 @@ class Store:
                     new_events = 1
             conn.execute("""UPDATE scans SET status = 'ok', finished_at = ?, requests = ?, heartbeat_at = ?,
                             rows_seen = ?, rows_total = ?, events = events + ? WHERE id = ? AND status = 'running'""",
-                         (observed_at, 1, observed_at, len(page.rows), meta["total_items"], new_events, scan))
+                         (observed_at, requests, observed_at, len(page.rows), meta["total_items"], new_events, scan))
         return new_events
 
     # -- read models -------------------------------------------------------
@@ -484,7 +484,7 @@ class Store:
 
     def delta_for(self, section_id, limit=12):
         with self.connection() as conn:
-            rows = conn.execute("""SELECT tags, changes, delta, observed_at FROM events
+            rows = conn.execute("""SELECT tags, changes, delta, observed_at, previous_at, created_at FROM events
                                    WHERE section_id = ? ORDER BY observed_at DESC, id DESC LIMIT ?""",
                                 (section_id, limit))
             return [self.event_dict(row) for row in rows]
