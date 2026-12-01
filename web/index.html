@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KeanOmniscient · 课程观测台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a href="#main" class="skip">跳至观测台</a>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <a href="/" class="brand" aria-label="KeanOmniscient 首页">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>Kean<span class="brand-accent">Omniscient</span></span>
+      </a>
+      <nav aria-label="页内导航">
+        <a href="#events">变动记录</a>
+        <a href="#sections">教学班</a>
+        <a href="#scans">采集记录</a>
+      </nav>
+      <div class="topbar-end">
+        <a id="source" href="https://kean-ss.colleague.elluciancloud.com/Student/Courses" target="_blank" rel="noopener">KeanWISE 目录 <span aria-hidden="true">↗</span></a>
+        <span id="connection" class="signal" role="status">读取本地数据库</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell" id="main">
+    <div class="heading">
+      <div>
+        <h1>课程观测台</h1>
+        <p id="summary">席位、容量与教学班状态 · 北京时间 UTC+8</p>
+      </div>
+      <label class="control scope-control">采集范围<select id="scope" disabled><option>暂无观测</option></select></label>
+    </div>
+    <p id="notice" class="notice" role="status" hidden></p>
+
+    <section class="replay" aria-label="快照回放">
+      <div class="replay-caption">
+        <span class="small-label">快照回放</span>
+        <span id="frame-time" class="mono">等待首轮采集</span>
+      </div>
+      <label class="replay-slider">
+        <span class="visually-hidden">选择观测轮次</span>
+        <input type="range" id="timeline" min="0" max="0" value="0" disabled>
+      </label>
+      <div class="replay-controls">
+        <button type="button" id="back" disabled aria-label="上一轮">‹</button>
+        <button type="button" id="play" disabled>播放</button>
+        <button type="button" id="forward" disabled aria-label="下一轮">›</button>
+        <button type="button" id="live" class="primary" disabled>跟随最新</button>
+      </div>
+    </section>
+
+    <div class="filters" aria-label="筛选快照">
+      <label class="control">学期<select id="term"><option value="">全部学期</option></select></label>
+      <label class="control">地点<select id="location"><option value="">全部地点</option></select></label>
+      <label class="control search-control">教学班搜索<input id="search" type="search" placeholder="课程名、教学班或 ID" autocomplete="off"></label>
+    </div>
+
+    <section class="metrics" aria-label="席位概况">
+      <article class="metric"><div class="small-label">目录教学班</div><div class="metric-value mono" id="total-stat">—</div><p id="locations-stat">覆盖地点</p></article>
+      <article class="metric"><div class="small-label">有余位</div><div class="metric-value mono gain" id="open-stat">—</div><p id="unlimited-stat">按目录余位数</p></article>
+      <article class="metric"><div class="small-label">无余位</div><div class="metric-value mono loss" id="full-stat">—</div><p id="unknown-stat">按目录余位数</p></article>
+      <article class="metric"><div class="small-label">本轮净占用变化</div><div class="metric-value mono" id="delta-stat">—</div><p id="delta-caption">相邻可比快照</p></article>
+    </section>
+
+    <div class="overview">
+      <section class="panel" id="events" aria-labelledby="events-heading">
+        <div class="panel-heading">
+          <div><h2 id="events-heading">变动记录 <span class="count mono" id="event-count">—</span></h2><p id="comparison">等待可比较的快照</p></div>
+          <label class="visually-hidden" for="event-filter">变动类型</label>
+          <select id="event-filter">
+            <option value="">全部变化</option>
+            <option value="occupied">净占用变化</option>
+            <option value="capacity">容量变化</option>
+            <option value="seats">余位跨零</option>
+            <option value="status">目录状态</option>
+            <option value="waitlist">候补变化</option>
+            <option value="listing">目录出现或缺席</option>
+          </select>
+        </div>
+        <ol id="event-list" class="event-list"></ol>
+        <p id="event-empty" class="empty">等待首轮采集。</p>
+        <button type="button" id="event-more" class="more" hidden>显示更多变化</button>
+      </section>
+
+      <aside class="side-panels" aria-label="地点与课程变动">
+        <section class="panel" aria-labelledby="location-heading">
+          <div class="panel-heading"><div><h2 id="location-heading">按授课地点</h2><p>以教学班计</p></div></div>
+          <div class="legend"><span class="key key-open">有余位</span><span class="key key-full">无余位</span><span class="key key-unknown">未报告或不限</span></div>
+          <ul class="location-list" id="location-list"></ul>
+          <p id="location-empty" class="empty">暂无地点数据。</p>
+          <button type="button" id="location-more" class="more" hidden>显示所有地点</button>
+        </section>
+        <section class="panel" aria-labelledby="rank-heading">
+          <div class="panel-heading"><div><h2 id="rank-heading">本轮课程席位增减</h2><p>汇总教学班各自的净变化</p></div></div>
+          <ul id="rank-list" class="rank-list"></ul>
+          <p id="rank-empty" class="empty">等待可比较的快照。</p>
+        </section>
+      </aside>
+    </div>
+
+    <section class="panel table-panel" id="sections" aria-labelledby="section-heading">
+      <div class="panel-heading">
+        <div><h2 id="section-heading">教学班 <span class="count mono" id="section-count">—</span></h2><p>选择教学班查看历次观测</p></div>
+        <label class="visually-hidden" for="seat-filter">席位筛选</label>
+        <select id="seat-filter">
+          <option value="">所有席位状态</option>
+          <option value="open">有余位</option>
+          <option value="full">无余位</option>
+          <option value="unknown">未报告或不限</option>
+        </select>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="教学班列表">
+        <table>
+          <thead><tr><th>教学班</th><th>学期 / 地点</th><th class="number">占用 / 容量</th><th class="number">余位</th><th class="number">候补</th><th>目录状态</th><th>观测时间</th></tr></thead>
+          <tbody id="section-list"></tbody>
+        </table>
+      </div>
+      <p id="section-empty" class="empty">暂无教学班。</p>
+      <div id="pagination" class="pagination" hidden>
+        <button type="button" id="prev-page">上一页</button>
+        <span id="page-label" class="mono"></span>
+        <button type="button" id="next-page">下一页</button>
+      </div>
+    </section>
+
+    <details class="panel diagnostics" id="scans">
+      <summary>采集记录</summary>
+      <p id="scan-window" class="muted">每条席位时间取自对应目录页的响应接收时间。</p>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="采集记录">
+        <table>
+          <thead><tr><th>采集范围</th><th>起止时间</th><th>页数</th><th>请求数</th><th>状态</th></tr></thead>
+          <tbody id="scan-list"></tbody>
+        </table>
+      </div>
+    </details>
+    <footer>数据来自 KeanWISE 公开教学班目录。变动以相邻观测之间的差值表示，只有目录观测时间。</footer>
+  </main>
+
+  <dialog id="history" aria-labelledby="history-title">
+    <div class="panel-heading">
+      <div><h2 id="history-title">教学班历史</h2><p id="history-description"></p></div>
+      <button type="button" id="close-history" autofocus>关闭</button>
+    </div>
+    <p id="history-note" class="notice" role="status">读取历史</p>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="教学班历史观测">
+      <table>
+        <thead><tr><th>观测时间</th><th class="number">占用</th><th class="number">容量</th><th class="number">余位</th><th class="number">候补</th><th>目录状态</th></tr></thead>
+        <tbody id="history-list"></tbody>
+      </table>
+    </div>
+  </dialog>
+</body>
+</html>

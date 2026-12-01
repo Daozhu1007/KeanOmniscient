@@ -1,0 +1,14 @@
+# Normalize text files in the repository; keep platform checkouts consistent.
+* text=auto
+
+*.py text
+*.md text
+*.js text
+*.css text
+*.html text
+*.txt text
+
+*.sqlite3 binary
+*.png binary
+*.jpg binary
+*.ico binary
