@@ -314,7 +314,7 @@ class Store:
                           requests, new_events, utcnow(), scan))
         return new_events
 
-    def finish(self, scan, pages, requests, baseline_ids, seen_ids):
+    def finish(self, scan, pages, requests, baseline_ids, seen_ids, rows_total=None):
         missing = 0
         finished_at = utcnow()
         with self.connection() as conn:
@@ -332,8 +332,10 @@ class Store:
                         self._insert_event(conn, scan, row, row["observed_at"], ["missing"], {}, None, finished_at)
                         missing += 1
             conn.execute("""UPDATE scans SET status = 'ok', finished_at = ?, page_timings = ?, requests = ?,
-                            events = events + ?, heartbeat_at = ? WHERE id = ? AND status = 'running'""",
-                         (finished_at, json.dumps(pages, ensure_ascii=False), requests, missing, finished_at, scan))
+                            events = events + ?, heartbeat_at = ?, rows_total = COALESCE(?, rows_total)
+                            WHERE id = ? AND status = 'running'""",
+                         (finished_at, json.dumps(pages, ensure_ascii=False), requests, missing, finished_at,
+                          rows_total, scan))
         return missing
 
     def fail(self, scan, message, requests, retry_at=None):
@@ -343,38 +345,49 @@ class Store:
                          (utcnow(), message, requests, retry_at, utcnow(), scan))
 
     def record_pulse(self, scan, scope, page):
+        """Store one aggregate sample and emit an event for every changed counter.
+
+        All three counters are comparable, including open+waitlist (previously a
+        silent change), and the event count written to the scan is the number of
+        events actually inserted rather than "a previous pulse existed".
+        """
         observed_at = page.timing["observed_at"]
         meta = page.meta
+        key = self.scope_key(scope)
         with self.connection() as conn:
-            previous = conn.execute("""SELECT * FROM pulses WHERE scope = ? ORDER BY observed_at DESC LIMIT 1""",
-                                    (self.scope_key(scope),)).fetchone()
+            previous = conn.execute("SELECT * FROM pulses WHERE scope = ? ORDER BY observed_at DESC LIMIT 1",
+                                    (key,)).fetchone()
             conn.execute("""INSERT INTO pulses(scan_id, scope, observed_at, total_items, open_sections,
                             open_and_waitlisted, facets, rtt_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                         (scan, self.scope_key(scope), observed_at, meta["total_items"],
+                         (scan, key, observed_at, meta["total_items"],
                           meta["open_sections"], meta["open_and_waitlisted"],
                           json.dumps(meta["facets"], ensure_ascii=False), page.timing["rtt_ms"]))
             created_at = utcnow()
-            if previous and (previous["open_sections"] != meta["open_sections"]
-                             or previous["total_items"] != meta["total_items"]):
-                changes = {}
-                for key in ("total_items", "open_sections", "open_and_waitlisted"):
-                    if previous[key] != meta[key]:
-                        changes[key] = [previous[key], meta[key]]
-                tags = []
-                if meta["open_sections"] is not None and previous["open_sections"] is not None:
-                    if meta["open_sections"] > previous["open_sections"]:
-                        tags.append("pulse_open_up")
-                    else:
-                        tags.append("pulse_open_down")
-                if "total_items" in changes:
-                    tags.append("pulse_listings")
-                section = {"section_id": "", "term": "", "name": "SCOPE PULSE", "course": "",
-                           "location": "", "observed_at": observed_at}
-                self._insert_event(conn, scan, section, previous["observed_at"], tags, changes, None, created_at)
+            new_events = 0
+            if previous:
+                changes = {field: [previous[field], meta[field]]
+                           for field in ("total_items", "open_sections", "open_and_waitlisted")
+                           if previous[field] != meta[field]}
+                if changes:
+                    tags = []
+                    for field, stem in (("total_items", "pulse_listing"),
+                                        ("open_sections", "pulse_open"),
+                                        ("open_and_waitlisted", "pulse_wait")):
+                        if field not in changes:
+                            continue
+                        before, after = changes[field]
+                        if before is None or after is None or before == after:
+                            tags.append(stem)
+                        else:
+                            tags.append(stem + ("_up" if after > before else "_down"))
+                    section = {"section_id": "", "term": "", "name": "SCOPE PULSE", "course": "",
+                               "location": "", "observed_at": observed_at}
+                    self._insert_event(conn, scan, section, previous["observed_at"], tags, changes, None, created_at)
+                    new_events = 1
             conn.execute("""UPDATE scans SET status = 'ok', finished_at = ?, requests = ?, heartbeat_at = ?,
                             rows_seen = ?, rows_total = ?, events = events + ? WHERE id = ? AND status = 'running'""",
-                         (observed_at, 1, observed_at, len(page.rows), meta["total_items"],
-                          1 if previous else 0, scan))
+                         (observed_at, 1, observed_at, len(page.rows), meta["total_items"], new_events, scan))
+        return new_events
 
     # -- read models -------------------------------------------------------
 
@@ -441,12 +454,15 @@ class Store:
             "occupancy": "enrolled DESC",
             "available": "available ASC",
         }.get(sort, "observed_at DESC")
+        # Rank first, filter second.  Filtering history before picking the latest
+        # row made a section that is now full appear as its last open observation.
+        ranked = """SELECT * FROM (SELECT o.*, ROW_NUMBER() OVER (
+                       PARTITION BY section_id ORDER BY observed_at DESC, scan_id DESC) rn
+                    FROM observations o) WHERE rn = 1"""
         with self.connection() as conn:
-            total = conn.execute(f"SELECT COUNT(*) FROM (SELECT section_id FROM observations{where} GROUP BY section_id)").fetchone()[0]
-            rows = conn.execute(f"""SELECT * FROM (SELECT o.*, ROW_NUMBER() OVER (
-                                        PARTITION BY section_id ORDER BY observed_at DESC, scan_id DESC) rn
-                                        FROM observations o{where}) WHERE rn = 1
-                                     ORDER BY {order} LIMIT ? OFFSET ?""", (*params, limit, offset))
+            total = conn.execute(f"SELECT COUNT(*) FROM ({ranked}){where}", params).fetchone()[0]
+            rows = conn.execute(f"SELECT * FROM ({ranked}){where} ORDER BY {order} LIMIT ? OFFSET ?",
+                                (*params, limit, offset))
             return total, [dict(row) for row in rows]
 
     def section_history(self, section_id, limit=200):
@@ -473,13 +489,33 @@ class Store:
                                 (section_id, limit))
             return [self.event_dict(row) for row in rows]
 
-    def state(self):
+    def state(self, fresh_seconds=1800):
+        """Report discovery, visibility, freshness and coverage as separate facts.
+
+        The latest row per section is a historical inventory: a class that once
+        appeared never leaves it.  Visibility comes from the newest successful
+        sweep of each scope; freshness is measured on that visible inventory.
+        """
         now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=fresh_seconds)).isoformat(timespec="milliseconds")
         with self.connection() as conn:
-            rows = [dict(row) for row in conn.execute("""SELECT * FROM (
-                        SELECT o.*, ROW_NUMBER() OVER (PARTITION BY section_id
-                               ORDER BY observed_at DESC, scan_id DESC) rn FROM observations o)
-                        WHERE rn = 1""")]
+            all_rows = [dict(row) for row in conn.execute("""SELECT * FROM (
+                            SELECT o.*, ROW_NUMBER() OVER (PARTITION BY section_id
+                                   ORDER BY observed_at DESC, scan_id DESC) rn FROM observations o)
+                            WHERE rn = 1""")]
+            sweep_rows = [dict(row) for row in conn.execute("""SELECT s.id, s.scope, s.finished_at,
+                            s.rows_total, s.pages_done, s.pages_total,
+                            (SELECT COUNT(*) FROM observations o WHERE o.scan_id = s.id) AS sections
+                         FROM scans s WHERE s.kind = 'sweep' AND s.status = 'ok' AND s.id = (
+                            SELECT MAX(id) FROM scans s2 WHERE s2.kind = 'sweep'
+                              AND s2.status = 'ok' AND s2.scope = s.scope)
+                         ORDER BY s.finished_at DESC""")]
+            visible_ids = set()
+            for sweep in sweep_rows:
+                visible_ids.update(row[0] for row in conn.execute(
+                    "SELECT section_id FROM observations WHERE scan_id = ?", (sweep["id"],)))
+            recent_ids = {row[0] for row in conn.execute(
+                "SELECT DISTINCT section_id FROM observations WHERE observed_at >= ?", (cutoff,))}
             pulses = [dict(row) for row in conn.execute("""SELECT p.*, s.scope AS scope_key FROM pulses p
                         JOIN scans s ON s.id = p.scan_id
                         WHERE p.id IN (SELECT MAX(id) FROM pulses GROUP BY scope) ORDER BY p.observed_at DESC""")]
@@ -489,12 +525,21 @@ class Store:
             events_hour = conn.execute("SELECT COUNT(*) FROM events WHERE observed_at > ?",
                                        ((now - timedelta(hours=1)).isoformat(timespec="milliseconds"),)).fetchone()[0]
             anomaly_count = conn.execute("SELECT COUNT(*) FROM anomalies").fetchone()[0]
-        open_count = sum(1 for row in rows if row["available"] is not None and row["available"] > 0)
-        full_count = sum(1 for row in rows if row["available"] is not None and row["available"] <= 0)
-        unlimited = sum(1 for row in rows if row["seat_counts"] == "unlimited")
+        latest_by_id = {row["section_id"]: row for row in all_rows}
+        visible_rows = [latest_by_id[sid] for sid in visible_ids if sid in latest_by_id]
+
+        def tally(rows):
+            opened = sum(1 for row in rows if row["available"] is not None and row["available"] > 0)
+            full = sum(1 for row in rows if row["available"] is not None and row["available"] <= 0)
+            return {"sections": len(rows), "open": opened, "full": full, "unknown": len(rows) - opened - full,
+                    "unlimited": sum(1 for row in rows if row["seat_counts"] == "unlimited"),
+                    "enrolled": sum(row["enrolled"] or 0 for row in rows),
+                    "capacity": sum(row["capacity"] or 0 for row in rows),
+                    "waitlisted": sum(row["waitlisted"] or 0 for row in rows)}
+
         by_term = {}
         by_location = {}
-        for row in rows:
+        for row in visible_rows:
             term = by_term.setdefault(row["term"], {"term": row["term"], "sections": 0, "open": 0, "full": 0})
             term["sections"] += 1
             if row["available"] is not None:
@@ -504,16 +549,26 @@ class Store:
             place["sections"] += 1
             if row["available"] is not None:
                 place["open" if row["available"] > 0 else "full"] += 1
-        ages = [age_seconds(row["observed_at"], now) for row in rows]
-        ages = [value for value in ages if value is not None]
+        ages = [value for value in (age_seconds(row["observed_at"], now) for row in visible_rows)
+                if value is not None]
+        history_ages = [value for value in (age_seconds(row["observed_at"], now) for row in all_rows)
+                        if value is not None]
+        coverage = [{"scope": json.loads(sweep["scope"]), "scope_key": sweep["scope"],
+                     "scan_id": sweep["id"], "finished_at": sweep["finished_at"],
+                     "age": age_seconds(sweep["finished_at"], now), "sections": sweep["sections"],
+                     "rows_total": sweep["rows_total"], "pages": f"{sweep['pages_done']}/{sweep['pages_total']}"}
+                    for sweep in sweep_rows]
+        visible = tally(visible_rows)
         return {
-            "sections": len(rows), "open": open_count, "full": full_count,
-            "unlimited": unlimited, "unknown": len(rows) - open_count - full_count,
-            "enrolled": sum(row["enrolled"] or 0 for row in rows),
-            "capacity": sum(row["capacity"] or 0 for row in rows),
-            "waitlisted": sum(row["waitlisted"] or 0 for row in rows),
-            "newest_age": min(ages) if ages else None,
-            "oldest_age": max(ages) if ages else None,
+            # `sections` and the flat counters keep the legacy read-only view working.
+            "sections": visible["sections"], "open": visible["open"], "full": visible["full"],
+            "unknown": visible["unknown"], "enrolled": visible["enrolled"],
+            "capacity": visible["capacity"], "waitlisted": visible["waitlisted"],
+            "covered": visible, "recent": {"sections": len(recent_ids), "window_seconds": fresh_seconds},
+            "cumulative": tally(all_rows), "historic_only": len(all_rows) - len(visible_rows),
+            "coverage": coverage,
+            "newest_age": min(ages) if ages else None, "oldest_age": max(ages) if ages else None,
+            "history_oldest_age": max(history_ages) if history_ages else None,
             "by_term": sorted(by_term.values(), key=lambda item: -item["sections"]),
             "by_location": sorted(by_location.values(), key=lambda item: -item["sections"])[:10],
             "pulses": pulses, "running": running,

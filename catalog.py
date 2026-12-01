@@ -324,6 +324,7 @@ class Catalog:
         """Yield each page as soon as it is received; no full-sweep barrier."""
         headers = self.guest_headers(scope)
         total = None
+        seen = set()
         number = 1
         while True:
             page = self.fetch_page(scope, headers, number)
@@ -331,6 +332,13 @@ class Catalog:
                 total = page.meta["total_items"]
             elif page.meta["total_items"] != total:
                 raise CatalogError("Total item count changed during the scan")
+            # fetch_page checks duplicates inside one page; a shifted index can
+            # repeat an id on a later page, so check across pages as well before
+            # the page is handed to the caller and committed.
+            for row in page.rows:
+                if row["section_id"] in seen:
+                    raise CatalogError("A section appeared twice across pages", halt=True)
+                seen.add(row["section_id"])
             if progress:
                 progress(number, page.meta["total_pages"], len(page.rows), total)
             yield page
@@ -357,13 +365,21 @@ class Catalog:
         page = self.fetch_page(scope, headers, 1, strict=False)
         return page, headers
 
-    def watch(self, names, terms):
-        """Poll exact section names with the catalog's keyword criteria."""
-        headers = self.guest_headers({"terms": terms, "subjects": [], "locations": []})
+    def watch(self, entries):
+        """Poll (name, term) pairs: one token request plus one request per section.
+
+        The old shape fetched a fresh guest page for every name, doubling the
+        request count, and silently dropped field anomalies found in the row.
+        """
+        terms = sorted({term for _, term in entries})
+        if not terms:
+            return []
+        scope = {"terms": terms, "subjects": [], "locations": []}
+        headers = self.guest_headers(scope)
         found = []
-        for name in names:
+        for name, term in entries:
             criteria = {
-                "terms": terms, "subjects": [], "locations": [],
+                **scope, "terms": [term],
                 "searchResultsView": "SectionListing", "quantityPerPage": PAGE_SIZE,
                 "sortOn": 2, "sortDirection": 0, "pageNumber": 1, "keyword": name,
             }
@@ -372,13 +388,14 @@ class Catalog:
             items = data.get("Sections")
             if not isinstance(items, list):
                 raise CatalogError("Unexpected keyword search response", halt=True)
-            row = None
+            row, anomalies = None, []
             for source in items:
-                if public_text(source.get("SectionNameDisplay")) == name:
-                    candidate, anomalies = normalize_section(source, reply.observed_at,
-                                                             {"terms": terms, "subjects": [], "locations": []})
-                    if candidate["term"] in terms:
-                        row, row_anomalies = candidate, anomalies
-                        break
-            found.append((name, row, reply.timing(0, len(items))))
+                if public_text(source.get("SectionNameDisplay")) != name:
+                    continue
+                candidate, row_anomalies = normalize_section(source, reply.observed_at,
+                                                            {"terms": [term], "subjects": [], "locations": []})
+                if candidate["term"] == term:
+                    row, anomalies = candidate, row_anomalies
+                    break
+            found.append((name, term, row, reply.timing(0, len(items)), anomalies))
         return found

@@ -27,13 +27,18 @@ TAG_LABEL = {
     "occupied_up": "OCC+", "occupied_down": "OCC-", "capacity_up": "CAP+",
     "capacity_down": "CAP-", "no_seats": "FULL", "seats_returned": "OPEN",
     "status": "STAT", "waitlist": "WAIT", "listed": "NEW", "missing": "GONE",
-    "updated": "UPD", "pulse_open_up": "PULSE+", "pulse_open_down": "PULSE-",
+    "updated": "UPD", "pulse_open_up": "PULSE+", "pulse_open_down": "PULSE-", "pulse_open": "PULSE",
+    "pulse_listing_up": "LIST+", "pulse_listing_down": "LIST-", "pulse_listing": "LIST",
+    "pulse_wait_up": "WAIT+", "pulse_wait_down": "WAIT-", "pulse_wait": "WAIT?",
     "pulse_listings": "PULSE#",
 }
 TAG_COLOR = {
     "occupied_up": "green", "seats_returned": "green", "capacity_up": "green", "pulse_open_up": "green",
+    "pulse_listing_up": "green", "pulse_wait_up": "green",
     "occupied_down": "red", "no_seats": "red", "capacity_down": "red", "pulse_open_down": "red",
+    "pulse_listing_down": "red", "pulse_wait_down": "red",
     "listed": "cyan", "pulse_listings": "cyan", "missing": "amber", "status": "magenta",
+    "pulse_open": "amber", "pulse_wait": "amber", "pulse_listing": "amber",
 }
 SORTS = ("seen", "name", "occupancy", "available")
 
@@ -145,6 +150,8 @@ class Console:
         self.total = 0
         self.selected = 0
         self.offset = 0
+        self.table_offset = 0
+        self.table_capacity = 1
         self.filter = ""
         self.term = ""
         self.sort = "seen"
@@ -160,12 +167,33 @@ class Console:
             return text
         return SGR[name] + text + SGR["reset"]
 
-    def refresh(self):
+    def ensure_visible(self):
+        """Keep the selected section inside the currently rendered table window."""
+        capacity = max(1, self.table_capacity)
+        self.selected = max(0, min(self.selected, max(0, len(self.rows) - 1)))
+        if self.selected < self.table_offset:
+            self.table_offset = self.selected
+        elif self.selected >= self.table_offset + capacity:
+            self.table_offset = self.selected - capacity + 1
+        self.table_offset = max(0, min(self.table_offset, max(0, len(self.rows) - capacity)))
+
+    def refresh(self, preserve=True):
+        # The table is ordered by observation time by default.  Re-reading it
+        # without an anchor silently moved the highlight to a different class.
+        anchor = self.rows[self.selected]["section_id"] if preserve and self.selected < len(self.rows) else None
         self.state = self.store.state()
         self.events = self.store.events(limit=120)
         self.total, self.rows = self.store.latest(
             limit=60, offset=self.offset, search=self.filter, term=self.term, sort=self.sort)
         self.watching = {(item["name"], item["term"]) for item in self.store.watchlist()}
+        if anchor is None:
+            self.selected = 0
+            self.table_offset = 0
+        else:
+            match = next((index for index, row in enumerate(self.rows)
+                          if row["section_id"] == anchor), None)
+            self.selected = match if match is not None else min(self.selected, max(0, len(self.rows) - 1))
+        self.ensure_visible()
         self.updated = time.monotonic()
 
     # -- render ------------------------------------------------------------
@@ -179,11 +207,17 @@ class Console:
 
     def global_lines(self):
         state = self.state
-        first = (f"GLOBAL  SECTIONS {fmt_num(state.get('sections'))}  OPEN {fmt_num(state.get('open'))}  "
-                 f"FULL {fmt_num(state.get('full'))}  UNKNOWN {fmt_num(state.get('unknown'))}  "
-                 f"OCC {fmt_num(state.get('enrolled'))}/{fmt_num(state.get('capacity'))}  "
+        covered = state.get("covered", {})
+        cumulative = state.get("cumulative", {})
+        recent = state.get("recent", {})
+        first = (f"COVERED {fmt_num(covered.get('sections'))}  LIVE {fmt_num(recent.get('sections'))}"
+                 f"/{fmt_age(recent.get('window_seconds'))}  CUMUL {fmt_num(cumulative.get('sections'))}  "
+                 f"OPEN {fmt_num(state.get('open'))}  FULL {fmt_num(state.get('full'))}  "
+                 f"UNKNOWN {fmt_num(state.get('unknown'))}  OCC "
+                 f"{fmt_num(state.get('enrolled'))}/{fmt_num(state.get('capacity'))}  "
                  f"WAIT {fmt_num(state.get('waitlisted'))}")
-        second = (f"FRESH  NEWEST {fmt_age(state.get('newest_age'))}  OLDEST {fmt_age(state.get('oldest_age'))}  "
+        second = (f"FRESH  INV NEWEST {fmt_age(state.get('newest_age'))}  OLDEST {fmt_age(state.get('oldest_age'))}  "
+                  f"HISTORY OLDEST {fmt_age(state.get('history_oldest_age'))}  "
                   f"EVENTS/1H {state.get('events_hour', 0)}  ANOMALIES {state.get('anomalies', 0)}  "
                   f"FILTER '{self.filter or 'ALL'}'  SORT {self.sort.upper()}  PAGE {self.offset // 60 + 1}")
         line1 = fit(first, self.width)
@@ -192,13 +226,25 @@ class Console:
             line2 = self.paint(line2, "amber")
         return [line1, line2]
 
+    def coverage_lines(self):
+        coverage = self.state.get("coverage", [])
+        if not coverage:
+            return [self.paint(fit("COVER  NONE  ·  run collect once to establish a sweep", self.width), "dim")]
+        parts = [f"{scope_label(item['scope'])} sweep#{item['scan_id']} "
+                 f"{fmt_num(item['sections'])}sec age {fmt_age(item['age'])}" for item in coverage[:3]]
+        return [fit("COVER  " + "   ".join(parts), self.width)]
+
     def event_lines(self, count, width):
         lines = []
         for event in self.events[:count]:
-            stamp = event["observed_at"][11:19] if len(event["observed_at"]) >= 19 else "--:--:--"
+            # T = local receipt time of the new catalog value; AGE = how long
+            # ago.  The previous receipt and write times are in DETAIL.
+            observed = event["observed_at"]
+            stamp = observed[11:19] if len(observed) >= 19 else "--:--:--"
             tags = "/".join(TAG_LABEL.get(tag, tag.upper()) for tag in event["tags"])
-            room = max(12, width - 20 - 18 - 12)
-            body = f"{stamp}  {fit(event['name'], 20)}  {fit(tags, 18)}  {fit(event_detail(event), room)}"
+            room = max(12, width - 52)
+            body = (f"{stamp} {fmt_age(age_seconds(observed)):>5}  {fit(event['name'], 20)}  "
+                    f"{fit(tags, 18)}  {fit(event_detail(event), room)}")
             lines.append(self.paint(fit(body, width), event_color(event)))
         while len(lines) < count:
             lines.append(" " * width)
@@ -215,9 +261,9 @@ class Console:
                 label = scope[:18]
             series = self.store.pulse_series(scope, 12)
             open_values = [row["open_sections"] for row in series if row["open_sections"] is not None]
-            body = (f"{fit(label, min(16, width // 3))}  IT {fmt_num(pulse['total_items']):>5}  "
-                    f"OP {fmt_num(pulse['open_sections']):>5}  "
-                    f"{spark(open_values, 8)}  {pulse['observed_at'][11:19]}")
+            body = (f"{fit(label, min(13, width // 3))} IT {fmt_num(pulse['total_items']):>5} "
+                    f"OP {fmt_num(pulse['open_sections']):>5} "
+                    f"{spark(open_values, 6)} {pulse['observed_at'][11:19]}")
             lines.append(self.paint(fit(body, width), "cyan"))
         if not pulses:
             lines.append(self.paint(fit("NO PULSE YET  ·  python omniscient.py pulse --term <CODE>", width), "dim"))
@@ -232,7 +278,10 @@ class Console:
             ["NAME", "TERM", "OCC/CAP", "AV", "WL", "STATUS", "SEEN", "DELTA"], [name_width] + widths[1:]))
         header = self.paint(header, "bold")
         lines = [header]
-        for index, row in enumerate(self.rows[:count]):
+        capacity = max(0, count - 1)
+        self.table_capacity = max(1, capacity)
+        self.ensure_visible()
+        for index, row in enumerate(self.rows[self.table_offset:self.table_offset + capacity], start=self.table_offset):
             marker = ">" if index == self.selected else " "
             key = (row["name"], row["term"])
             star = "*" if key in self.watching else " "
@@ -280,16 +329,17 @@ class Console:
 
     def normal_frame(self):
         height = max(24, self.height)
-        fixed = 12
+        fixed = 13
         room = height - fixed
         tape_height = max(4, min(14, room // 2))
         table_height = max(3, room - tape_height - 4)
         collector_height = min(3, max(1, len(self.state.get("running", []))))
         lines = [self.header(), "═" * self.width]
         lines.extend(self.global_lines())
+        lines.extend(self.coverage_lines())
         left_width = max(40, int(self.width * 0.62))
         right_width = max(1, self.width - left_width - 1)
-        lines.append(rule("LIVE EVENT TAPE", left_width) + "┬" + rule("SCOPE PULSE", right_width))
+        lines.append(rule("LIVE EVENT TAPE  T=observed AGE=now", left_width) + "┬" + rule("SCOPE PULSE", right_width))
         lines.extend(self.side_by_side(self.event_lines(tape_height, left_width),
                                        self.pulse_lines(tape_height, right_width), left_width))
         lines.append(rule(f"SECTIONS  {self.total:,} MATCHES  ·  ↑↓ SELECT  ENTER DETAIL  / FILTER", self.width))
@@ -310,6 +360,7 @@ class Console:
             "1..4         sort seen/name/occupancy/available",
             "*            watch / unwatch selected section",
             "r            refresh local data now",
+            "TIME         tape T=observed AGE=now; DETAIL shows previous + write time",
             ":sort NAME   change sort          :term CODE   filter one term",
             ":filter TEXT filter sections      :clear       reset filters",
             ":watch NAME  add watched section  :unwatch NAME remove it",
@@ -333,17 +384,22 @@ class Console:
             lines.append(self.paint(fit(f"  {row['name']}   {row['title']}   {row['term_name']}   {row['location_name']}   ID {row['section_id']}", self.width), "bold"))
             lines.append(" " * self.width)
             lines.append(self.paint(fit("  TIME            OCC   CAP   AV   WL   STATUS   SCOPE", self.width), "dim"))
-            history = self.store.section_history(row["section_id"], self.height - 8)
+            history = self.store.section_history(row["section_id"], self.height - 16)
             for entry in history:
                 body = (f"  {entry['observed_at'][:19]:<19}  {fmt_num(entry['enrolled']):>4}  "
                         f"{fmt_num(entry['capacity']):>4}  {fmt_num(entry['available']):>4}  "
                         f"{fmt_num(entry['waitlisted']):>4}  {fit(entry['status'] or '-', 9)}  {entry['scope']}")
                 lines.append(self.paint(fit(body, self.width), "green" if entry["scan_status"] == "ok" else None))
-            recent = self.store.delta_for(row["section_id"], 6)
+            recent = self.store.delta_for(row["section_id"], 5)
             lines.append(" " * self.width)
-            lines.append(rule("RECENT EVENTS", self.width))
+            lines.append(rule("RECENT EVENTS · OBSERVED / PREVIOUS / WRITTEN", self.width))
             for event in recent:
-                lines.append(self.paint(fit(f"{event['observed_at'][11:19]}  {'/'.join(event['tags']):<18}  {event_detail(event)}", self.width),
+                previous = event.get("previous_at")
+                times = (f"  OBS {event['observed_at'][:19]}  "
+                         f"PREV {previous[:19] if previous else '--'}  "
+                         f"WRT {(event.get('created_at') or '')[:19]}")
+                lines.append(self.paint(fit(times, self.width), "dim"))
+                lines.append(self.paint(fit(f"  {'/'.join(event['tags']):<18}  {event_detail(event)}", self.width),
                                         event_color(event)))
         while len(lines) < self.height - 1:
             lines.append(" " * self.width)
@@ -377,19 +433,19 @@ class Console:
         elif verb == "sort" and len(parts) > 1 and parts[1] in SORTS:
             self.sort = parts[1]
             self.offset = 0
-            self.refresh()
+            self.refresh(preserve=False)
         elif verb == "term":
             self.term = parts[1] if len(parts) > 1 else ""
             self.offset = 0
-            self.refresh()
+            self.refresh(preserve=False)
         elif verb == "filter":
             self.filter = " ".join(parts[1:])
             self.offset = 0
-            self.refresh()
+            self.refresh(preserve=False)
         elif verb == "clear":
             self.filter = self.term = ""
             self.offset = 0
-            self.refresh()
+            self.refresh(preserve=False)
         elif verb == "watch" and len(parts) > 1:
             name = parts[1]
             term = self.term or (self.rows[self.selected]["term"] if self.rows else "")
@@ -436,17 +492,19 @@ class Console:
             self.command = ""
         elif value == "UP":
             self.selected = max(0, self.selected - 1)
+            self.ensure_visible()
         elif value == "DOWN":
             self.selected = min(max(0, len(self.rows) - 1), self.selected + 1)
+            self.ensure_visible()
         elif value == "PGUP":
             self.offset = max(0, self.offset - 60)
             self.selected = 0
-            self.refresh()
+            self.refresh(preserve=False)
         elif value == "PGDN":
             if self.offset + 60 < self.total:
                 self.offset += 60
                 self.selected = 0
-                self.refresh()
+                self.refresh(preserve=False)
         elif value in ("\n", "\r"):
             self.mode = "detail"
         elif value == "*":
@@ -466,7 +524,7 @@ class Console:
         elif value in ("1", "2", "3", "4"):
             self.sort = SORTS[int(value) - 1]
             self.offset = 0
-            self.refresh()
+            self.refresh(preserve=False)
         return True
 
 
