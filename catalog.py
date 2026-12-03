@@ -1,6 +1,13 @@
-"""Read the public KeanWISE Section Listing, using its guest session and pagination."""
+"""Read the public KeanWISE Section Listing with a polite, observable request path.
 
-from dataclasses import dataclass
+The catalog fixed page size is 30 and the response carries scope-level aggregate
+counts.  Both facts shape this module: a sweep is a sequence of small pages, and
+a single page is enough for a cheap scope "pulse".  Section identity is checked
+on every row; suspicious numeric fields are kept as null and recorded as an
+anomaly instead of silently corrupting a comparison.
+"""
+
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
@@ -16,7 +23,8 @@ SEARCH = ORIGIN + "/Student/Courses/Search"
 SEARCH_CRITERIA = ORIGIN + "/Student/Courses/PostSearchCriteria"
 ADVANCED_SEARCH = ORIGIN + "/Student/Courses/GetCatalogAdvancedSearch"
 PAGE_SIZE = 30
-REQUEST_GAP_SECONDS = 5
+DEFAULT_REQUEST_GAP_SECONDS = 5.0
+MIN_REQUEST_GAP_SECONDS = 1.0
 
 
 def utcnow():
@@ -92,19 +100,85 @@ class Reply:
         }
 
 
-def integer(value, *, signed=False):
-    if type(value) is int and (signed or value >= 0):
-        return value
-    return None
+@dataclass
+class Anomaly:
+    section_id: str
+    field: str
+    value: str
+    reason: str
+
+
+@dataclass
+class Page:
+    number: int
+    rows: list
+    timing: dict
+    meta: dict
+    anomalies: list = field(default_factory=list)
 
 
 def public_text(value):
     return value.strip() if isinstance(value, str) else ""
 
 
+def number(value, section_id, name, anomalies, *, signed=False):
+    """Coerce a catalog counter; never let a malformed value become a fake delta."""
+    raw = value
+    parsed = None
+    if type(value) is int:
+        parsed = value
+    elif isinstance(value, str) and value.strip().isascii() and value.strip().lstrip("+-").isdecimal():
+        parsed = int(value.strip())
+        anomalies.append(Anomaly(section_id, name, value[:80], "string_integer"))
+    elif isinstance(value, float) and value.is_integer():
+        parsed = int(value)
+        anomalies.append(Anomaly(section_id, name, str(value), "float_integer"))
+    if parsed is not None:
+        if parsed < 0 and not signed:
+            anomalies.append(Anomaly(section_id, name, str(raw)[:80], "negative_value"))
+            return None
+        return parsed
+    if raw is not None:
+        anomalies.append(Anomaly(section_id, name, str(raw)[:80], "invalid_integer"))
+    return None
+
+
+def counter(data, key):
+    value = data.get(key)
+    return value.get("Count") if isinstance(value, dict) else None
+
+
+def facets(data, key):
+    result = {}
+    values = data.get(key)
+    if isinstance(values, list):
+        for item in values:
+            if isinstance(item, dict) and item.get("Value") is not None:
+                result[str(item["Value"])] = item.get("Count")
+    return result
+
+
+def page_meta(data):
+    return {
+        "total_items": number(data.get("TotalItems"), "scope", "TotalItems", []),
+        "total_pages": number(data.get("TotalPages"), "scope", "TotalPages", []),
+        "page_size": number(data.get("PageSize"), "scope", "PageSize", []),
+        "current_page": number(data.get("CurrentPageIndex"), "scope", "CurrentPageIndex", []),
+        "open_sections": counter(data, "OpenSections"),
+        "open_and_waitlisted": counter(data, "OpenAndWaitlistedSections"),
+        "facets": {
+            "subjects": facets(data, "Subjects"),
+            "locations": facets(data, "Locations"),
+            "terms": facets(data, "TermFilters"),
+            "levels": facets(data, "AcademicLevels"),
+        },
+    }
+
+
 def normalize_section(section, observed_at, scope):
     if not isinstance(section, dict):
         raise CatalogError("Unexpected section row", halt=True)
+    anomalies = []
 
     section_id = public_text(section.get("Id"))
     term = public_text(section.get("TermId"))
@@ -125,7 +199,7 @@ def normalize_section(section, observed_at, scope):
     else:
         seat_counts = "unavailable"
     reported = seat_counts == "reported"
-    return {
+    result = {
         "section_id": section_id,
         "term": term,
         "term_name": public_text(section.get("TermDisplay")) or term,
@@ -136,19 +210,26 @@ def normalize_section(section, observed_at, scope):
         "location_name": public_text(section.get("LocationDisplay")) or location,
         "status": public_text(section.get("AvailabilityStatus")),
         "seat_counts": seat_counts,
-        "enrolled": integer(section.get("Enrolled")) if reported else None,
-        "available": integer(section.get("Available"), signed=True) if reported else None,
-        "capacity": integer(section.get("Capacity")) if reported else None,
-        "waitlisted": integer(section.get("Waitlisted")) if reported else None,
+        "enrolled": number(section.get("Enrolled"), section_id, "enrolled", anomalies) if reported else None,
+        "available": number(section.get("Available"), section_id, "available", anomalies, signed=True) if reported else None,
+        "capacity": number(section.get("Capacity"), section_id, "capacity", anomalies) if reported else None,
+        "waitlisted": number(section.get("Waitlisted"), section_id, "waitlisted", anomalies) if reported else None,
         "observed_at": observed_at,
     }
+    if reported and any(result[key] is None for key in ("enrolled", "available", "capacity")):
+        anomalies.append(Anomaly(section_id, "seat_counts", seat_counts, "reported_but_incomplete"))
+    if reported and result["capacity"] and result["enrolled"] is not None:
+        if result["available"] is not None and abs(result["available"]) > result["capacity"] * 4:
+            anomalies.append(Anomaly(section_id, "available", str(result["available"]), "available_far_beyond_capacity"))
+    return result, anomalies
 
 
 class Catalog:
-    def __init__(self):
+    def __init__(self, gap=DEFAULT_REQUEST_GAP_SECONDS):
         self.session = requests.Session()
         self.session.trust_env = False
-        self.session.headers["User-Agent"] = "KeanOmniscient/0.1 (public course catalog observer)"
+        self.session.headers["User-Agent"] = "KeanOmniscient/0.2 (public course catalog observer)"
+        self.gap = max(MIN_REQUEST_GAP_SECONDS, float(gap))
         self.last_request = float("-inf")
         self.requests = 0
 
@@ -156,14 +237,19 @@ class Catalog:
         self.session.close()
 
     def request(self, method, url, **kwargs):
-        sleep(max(0, self.last_request + REQUEST_GAP_SECONDS - monotonic()))
-        self.last_request = monotonic()
-        self.requests += 1
-        started_at = utcnow()
-        try:
-            response = self.session.request(method, url, timeout=(8, 30), allow_redirects=False, **kwargs)
-        except requests.exceptions.RequestException as exc:
-            raise CatalogError(f"Catalog connection failed ({type(exc).__name__})") from None
+        response = None
+        for attempt in range(3):
+            sleep(max(0, self.last_request + self.gap - monotonic()))
+            self.last_request = monotonic()
+            self.requests += 1
+            started_at = utcnow()
+            try:
+                response = self.session.request(method, url, timeout=(8, 30), allow_redirects=False, **kwargs)
+                break
+            except requests.exceptions.RequestException as exc:
+                if attempt == 2:
+                    raise CatalogError(f"Catalog connection failed ({type(exc).__name__})") from None
+                sleep(2 * (attempt + 1))
         observed_at = utcnow()
         elapsed_ms = round((monotonic() - self.last_request) * 1000)
         status = response.status_code
@@ -195,53 +281,121 @@ class Catalog:
         result = self.request("GET", ADVANCED_SEARCH, headers=headers).json()
         return {key: result.get(key) for key in ("Terms", "Subjects", "Locations")}
 
-    def scan(self, scope, progress):
-        headers = self.guest_headers(scope)
+    def fetch_page(self, scope, headers, number, *, strict=True):
         criteria = {
             **scope,
             "searchResultsView": "SectionListing",
             "quantityPerPage": PAGE_SIZE,
             "sortOn": 2,
             "sortDirection": 0,
-            "pageNumber": 1,
+            "pageNumber": number,
         }
+        reply = self.request("POST", SEARCH_CRITERIA, json=criteria, headers=headers)
+        data = reply.json()
+        items = data.get("Sections")
+        meta = page_meta(data)
+        if data.get("TypeOfSearchResultView") != "SectionListing" or not isinstance(items, list):
+            raise CatalogError("Unexpected section listing view", halt=True)
+        if meta["page_size"] != PAGE_SIZE or meta["total_items"] is None or meta["total_pages"] is None:
+            raise CatalogError("Unexpected section listing fields or search error", halt=True)
+        if data.get("ErrorMessage"):
+            raise CatalogError(f"Catalog search error: {data['ErrorMessage']}", halt=True)
+        if strict:
+            total = meta["total_items"]
+            expected_pages = max(1, ceil(total / PAGE_SIZE))
+            expected_items = min(PAGE_SIZE, max(0, total - (number - 1) * PAGE_SIZE))
+            if (len(items) != expected_items or number > expected_pages
+                    or (total > 0 and (meta["total_pages"] != expected_pages or meta["current_page"] != number))
+                    or (total == 0 and (meta["total_pages"] > 1 or meta["current_page"] not in (0, 1)))):
+                raise CatalogError("Pagination changed during the scan")
+        rows = []
+        anomalies = []
+        seen = set()
+        for source_row in items:
+            row, row_anomalies = normalize_section(source_row, reply.observed_at, scope)
+            if row["section_id"] in seen:
+                raise CatalogError("A section appeared twice during the scan", halt=True)
+            seen.add(row["section_id"])
+            rows.append(row)
+            anomalies.extend(row_anomalies)
+        return Page(number, rows, reply.timing(number, len(rows)), meta, anomalies)
+
+    def iter_pages(self, scope, progress=None):
+        """Yield each page as soon as it is received; no full-sweep barrier."""
+        headers = self.guest_headers(scope)
+        total = None
+        seen = set()
+        number = 1
+        while True:
+            page = self.fetch_page(scope, headers, number)
+            if total is None:
+                total = page.meta["total_items"]
+            elif page.meta["total_items"] != total:
+                raise CatalogError("Total item count changed during the scan")
+            # fetch_page checks duplicates inside one page; a shifted index can
+            # repeat an id on a later page, so check across pages as well before
+            # the page is handed to the caller and committed.
+            for row in page.rows:
+                if row["section_id"] in seen:
+                    raise CatalogError("A section appeared twice across pages", halt=True)
+                seen.add(row["section_id"])
+            if progress:
+                progress(number, page.meta["total_pages"], len(page.rows), total)
+            yield page
+            if number >= page.meta["total_pages"]:
+                break
+            number += 1
+
+    def scan(self, scope, progress=None, on_page=None):
         rows = {}
         pages = []
-        total = None
-        while True:
-            number = criteria["pageNumber"]
+        anomalies = []
+        for page in self.iter_pages(scope, progress):
+            for row in page.rows:
+                rows[row["section_id"]] = row
+            pages.append(page.timing)
+            anomalies.extend(page.anomalies)
+            if on_page:
+                on_page(page)
+        return list(rows.values()), pages, anomalies
+
+    def pulse(self, scope):
+        """Fetch a guest token and the first page for scope-level counts."""
+        headers = self.guest_headers(scope)
+        page = self.fetch_page(scope, headers, 1, strict=False)
+        return page, headers
+
+    def watch(self, entries):
+        """Poll (name, term) pairs: one token request plus one request per section.
+
+        The old shape fetched a fresh guest page for every name, doubling the
+        request count, and silently dropped field anomalies found in the row.
+        """
+        terms = sorted({term for _, term in entries})
+        if not terms:
+            return []
+        scope = {"terms": terms, "subjects": [], "locations": []}
+        headers = self.guest_headers(scope)
+        found = []
+        for name, term in entries:
+            criteria = {
+                **scope, "terms": [term],
+                "searchResultsView": "SectionListing", "quantityPerPage": PAGE_SIZE,
+                "sortOn": 2, "sortDirection": 0, "pageNumber": 1, "keyword": name,
+            }
             reply = self.request("POST", SEARCH_CRITERIA, json=criteria, headers=headers)
             data = reply.json()
             items = data.get("Sections")
-            size = integer(data.get("PageSize"))
-            count = integer(data.get("TotalItems"))
-            page_count = integer(data.get("TotalPages"))
-            if (
-                data.get("TypeOfSearchResultView") != "SectionListing"
-                or not isinstance(items, list) or size != PAGE_SIZE or count is None
-                or page_count is None or data.get("ErrorMessage")
-            ):
-                raise CatalogError("Unexpected section listing fields or search error", halt=True)
-            expected_pages = max(1, ceil(count / size))
-            if total is None:
-                total = count
-            expected_items = min(size, max(0, count - (number - 1) * size))
-            if (
-                count != total or len(items) != expected_items or number > expected_pages
-                or (count > 0 and (page_count != expected_pages or data.get("CurrentPageIndex") != number))
-                or (count == 0 and (page_count > 1 or data.get("CurrentPageIndex") not in (0, 1)))
-            ):
-                raise CatalogError("Pagination changed during the scan")
-
-            for source_row in items:
-                row = normalize_section(source_row, reply.observed_at, scope)
-                section_id = row["section_id"]
-                if section_id in rows:
-                    raise CatalogError("A section appeared twice during the scan")
-                rows[section_id] = row
-            pages.append(reply.timing(number, len(items)))
-            progress(number, expected_pages, len(rows), total)
-            if number == expected_pages:
-                break
-            criteria["pageNumber"] += 1
-        return list(rows.values()), pages
+            if not isinstance(items, list):
+                raise CatalogError("Unexpected keyword search response", halt=True)
+            row, anomalies = None, []
+            for source in items:
+                if public_text(source.get("SectionNameDisplay")) != name:
+                    continue
+                candidate, row_anomalies = normalize_section(source, reply.observed_at,
+                                                            {"terms": [term], "subjects": [], "locations": []})
+                if candidate["term"] == term:
+                    row, anomalies = candidate, row_anomalies
+                    break
+            found.append((name, term, row, reply.timing(0, len(items)), anomalies))
+        return found
