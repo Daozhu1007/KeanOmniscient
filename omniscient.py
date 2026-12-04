@@ -4,7 +4,9 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -18,11 +20,26 @@ from store import Store
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DB = ROOT / "data" / "observations.sqlite3"
+OBSERVATION_INTERVALS = {"sweep": (1800, 300), "pulse": (300, 60), "watch": (120, 60)}
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
+
+
+def default_db():
+    if configured := os.environ.get("KEANOMNISCIENT_DB"):
+        return Path(configured).expanduser()
+    if (ROOT / "pyproject.toml").is_file():
+        return DEFAULT_DB
+    from platformdirs import user_data_path
+
+    return user_data_path("KeanOmniscient", appauthor=False) / DEFAULT_DB.name
+
+
+class CollectorBusy(SystemExit):
+    pass
 
 
 @contextmanager
@@ -39,11 +56,15 @@ def collector_lock(db_path):
 
                 fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise SystemExit("A collector is already running for this database") from None
+            raise CollectorBusy("A collector is already running for this database") from None
         yield
 
 
-def cooldown(store):
+def report(message):
+    print(message, flush=True)
+
+
+def cooldown(store, *, pause=None, emit=report):
     """Honour a server cooldown regardless of the scope that triggered it.
 
     The catalog rate limit belongs to the host/session, not to a search scope;
@@ -55,8 +76,8 @@ def cooldown(store):
         return
     remaining = (datetime.fromisoformat(retry_at) - datetime.now(timezone.utc)).total_seconds()
     if remaining > 0:
-        print(f"Catalog cooldown until {retry_at}", flush=True)
-        sleep(remaining)
+        emit(f"Catalog cooldown until {retry_at}")
+        (pause or sleep)(remaining)
 
 
 def scope_of(args):
@@ -77,30 +98,30 @@ def retry_stamp(delay):
     return (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec="milliseconds")
 
 
-def collect_round(store, catalog, scope, interval):
+def collect_round(store, catalog, scope, interval, *, emit=report):
     """One sweep. Returns (failed, next delay); never manages locks or gaps."""
     scan = store.start(scope)
     seen = set()
     initial_requests = catalog.requests
     events = 0
-    print(f"Sweep {scan} - {scope}", flush=True)
+    emit(f"Sweep {scan} - {scope}")
 
     def progress(number, total, rows_seen, expected):
         if number in (1, total) or number % 10 == 0:
-            print(f"  page {number}/{total} - {rows_seen}/{expected} sections", flush=True)
+            emit(f"  page {number}/{total} - {rows_seen}/{expected} sections")
 
     def on_page(page):
         nonlocal events
         events += store.record_page(scan, page, baseline, seen, catalog.requests - initial_requests)
         for anomaly in page.anomalies:
-            print(f"  anomaly {anomaly.section_id} {anomaly.field}: {anomaly.reason}", flush=True)
+            emit(f"  anomaly {anomaly.section_id} {anomaly.field}: {anomaly.reason}")
 
     try:
         baseline = store.baseline_ids(scope, scan)
         rows, pages, anomalies = catalog.scan(scope, progress, on_page)
         missing = store.finish(scan, pages, catalog.requests - initial_requests, baseline, seen)
-        print(f"  saved {len(rows)} sections / {len(pages)} pages / {events + missing} events"
-              + (f" / {len(anomalies)} anomalies" if anomalies else ""), flush=True)
+        emit(f"  saved {len(rows)} sections / {len(pages)} pages / {events + missing} events"
+             + (f" / {len(anomalies)} anomalies" if anomalies else ""))
         return 0, interval
     except CatalogError as exc:
         delay = failure_delay(interval, exc)
@@ -108,7 +129,7 @@ def collect_round(store, catalog, scope, interval):
         store.fail(scan, str(exc), catalog.requests - initial_requests, retry_at)
         if exc.halt:
             raise
-        print(f"  {exc}" + (f" - cooldown until {retry_at}" if retry_at else ""), flush=True)
+        emit(f"  {exc}" + (f" - cooldown until {retry_at}" if retry_at else ""))
         return 1, delay
     except BaseException:
         # Any unexpected failure must not leave a scan stuck in 'running'.
@@ -132,7 +153,7 @@ def collect(store, catalog, args):
         return 1 if failed else 0
 
 
-def pulse_round(store, catalog, scope, interval):
+def pulse_round(store, catalog, scope, interval, *, emit=report):
     """One aggregate sample. Returns (failed, next delay)."""
     scan = store.start(scope, kind="pulse")
     initial_requests = catalog.requests
@@ -141,10 +162,9 @@ def pulse_round(store, catalog, scope, interval):
         requests = catalog.requests - initial_requests
         events = store.record_pulse(scan, scope, page, requests)
         meta = page.meta
-        print(f"pulse {scan} - {scope} - items={meta['total_items']} "
-              f"open={meta['open_sections']} open+waitlist={meta['open_and_waitlisted']} "
-              f"rtt={page.timing['rtt_ms']}ms events={events} requests={requests}",
-              flush=True)
+        emit(f"pulse {scan} - {scope} - items={meta['total_items']} "
+             f"open={meta['open_sections']} open+waitlist={meta['open_and_waitlisted']} "
+             f"rtt={page.timing['rtt_ms']}ms events={events} requests={requests}")
         return 0, interval
     except CatalogError as exc:
         delay = failure_delay(interval, exc)
@@ -152,7 +172,7 @@ def pulse_round(store, catalog, scope, interval):
         store.fail(scan, str(exc), catalog.requests - initial_requests, retry_at)
         if exc.halt:
             raise
-        print(f"  {exc}" + (f" - cooldown until {retry_at}" if retry_at else ""), flush=True)
+        emit(f"  {exc}" + (f" - cooldown until {retry_at}" if retry_at else ""))
         return 1, delay
     except BaseException:
         store.fail(scan, "Collector stopped", catalog.requests - initial_requests)
@@ -175,7 +195,7 @@ def pulse(store, catalog, args):
         return 1 if failed else 0
 
 
-def watch_round(store, catalog, interval):
+def watch_round(store, catalog, interval, *, emit=report):
     """One pass over the watchlist. Returns (failed, next delay)."""
     entries = [(item["name"], item["term"]) for item in store.watchlist()]
     terms = sorted({term for _, term in entries})
@@ -188,19 +208,18 @@ def watch_round(store, catalog, interval):
     try:
         for name, term, row, timing, row_anomalies in catalog.watch(entries):
             if row is None:
-                print(f"  {name} ({term}): not returned by the catalog", flush=True)
+                emit(f"  {name} ({term}): not returned by the catalog")
                 continue
             page = Page(0, [row], timing, page_meta_stub([row]), row_anomalies)
             events += store.record_page(scan, page, None, seen, catalog.requests - initial_requests)
             anomalies += len(row_anomalies)
             found += 1
-            print(f"  {name}  enrolled={row['enrolled']} available={row['available']} "
-                  f"at {timing['observed_at']}" + (f" anomalies={len(row_anomalies)}" if row_anomalies else ""),
-                  flush=True)
+            emit(f"  {name}  enrolled={row['enrolled']} available={row['available']} "
+                 f"at {timing['observed_at']}" + (f" anomalies={len(row_anomalies)}" if row_anomalies else ""))
         requests = catalog.requests - initial_requests
         store.finish(scan, [], requests, None, seen, rows_total=len(entries))
-        print(f"watch {scan} - {found}/{len(entries)} sections / {events} events / "
-              f"{anomalies} anomalies / {requests} requests", flush=True)
+        emit(f"watch {scan} - {found}/{len(entries)} sections / {events} events / "
+             f"{anomalies} anomalies / {requests} requests")
         return 0, interval
     except CatalogError as exc:
         delay = failure_delay(interval, exc)
@@ -208,7 +227,7 @@ def watch_round(store, catalog, interval):
         store.fail(scan, str(exc), catalog.requests - initial_requests, retry_at)
         if exc.halt:
             raise
-        print(f"  {exc}" + (f" - cooldown until {retry_at}" if retry_at else ""), flush=True)
+        emit(f"  {exc}" + (f" - cooldown until {retry_at}" if retry_at else ""))
         return 1, delay
     except BaseException:
         store.fail(scan, "Collector stopped", catalog.requests - initial_requests)
@@ -233,7 +252,7 @@ def watch(store, catalog, args):
         print(f"removed {args.remove}")
         return 0
     if not entries:
-        print("Watchlist is empty. Add one with: python omniscient.py watch --add 'CPS*1032*W01' --term 2027SPW")
+        print("Watchlist is empty. Add one with: keanomniscient watch --add 'CPS*1032*W01' --term 2027SPW")
         return 1
     with collector_lock(store.path):
         store.abandon_incomplete(stale_seconds=max(600, args.gap * 30))
@@ -249,7 +268,7 @@ def watch(store, catalog, args):
         return 1 if failed else 0
 
 
-def observe(store, catalog, args):
+def observe(store, catalog, args, *, pause=None, emit=report):
     """Run all channels in one process with one session, budget and cooldown.
 
     Channels are serialised: the catalog gap is shared by a single Catalog
@@ -261,36 +280,36 @@ def observe(store, catalog, args):
     channels = []
     if args.sweep_interval:
         channels.append(("sweep", args.sweep_interval, 0,
-                         lambda: collect_round(store, catalog, scope, args.sweep_interval)))
+                         lambda: collect_round(store, catalog, scope, args.sweep_interval, emit=emit)))
     if args.pulse_interval:
         channels.append(("pulse", args.pulse_interval, 5,
-                         lambda: pulse_round(store, catalog, scope, args.pulse_interval)))
+                         lambda: pulse_round(store, catalog, scope, args.pulse_interval, emit=emit)))
     if args.watch_interval and entries:
         channels.append(("watch", args.watch_interval, 10,
-                         lambda: watch_round(store, catalog, args.watch_interval)))
+                         lambda: watch_round(store, catalog, args.watch_interval, emit=emit)))
     elif args.watch_interval:
-        print("observe: watchlist is empty, watch channel disabled", flush=True)
+        emit("observe: watchlist is empty, watch channel disabled")
     if not channels:
-        print("observe needs at least one enabled channel", flush=True)
+        emit("observe needs at least one enabled channel")
         return 1
-    print(f"observe - gap {catalog.gap:.1f}s - "
-          + " ".join(f"{name}/{interval}s" for name, interval, _, _ in channels), flush=True)
+    emit(f"observe - gap {catalog.gap:.1f}s - "
+         + " ".join(f"{name}/{interval}s" for name, interval, _, _ in channels))
     with collector_lock(store.path):
         store.abandon_incomplete(stale_seconds=max(600, args.gap * 30))
         started = monotonic()
         due = {name: started + stagger for name, _, stagger, _ in channels}
-        failed = False
         while True:
-            cooldown(store)
+            if pause is not None:
+                pause(0)
+            cooldown(store, pause=pause, emit=emit)
             name, interval, _, run = min(channels, key=lambda channel: due[channel[0]])
             wait = due[name] - monotonic()
             if wait > 0:
-                sleep(min(wait, 5))
+                (pause or sleep)(min(wait, 5))
                 continue
-            failed, delay = run()
+            _, delay = run()
             due[name] = monotonic() + max(delay, interval)
-            print(f"  next {name} in {due[name] - monotonic():.0f}s", flush=True)
-    return 1 if failed else 0
+            emit(f"  next {name} in {due[name] - monotonic():.0f}s")
 
 
 def handler_for(store):
@@ -316,7 +335,7 @@ def handler_for(store):
             url = urlsplit(self.path)
             if url.path in STATIC:
                 name, content_type = STATIC[url.path]
-                self.reply((ROOT / "web" / name).read_bytes(), content_type)
+                self.reply(files("keanomniscient").joinpath("web", name).read_bytes(), content_type)
                 return
             if url.path == "/api/scans":
                 self.json({"scans": store.scans(), "request_gap_seconds": DEFAULT_REQUEST_GAP_SECONDS})
@@ -364,14 +383,28 @@ def code(value):
     return normalized
 
 
+def validate_observation(args):
+    if not isfinite(args.gap) or args.gap < MIN_REQUEST_GAP_SECONDS:
+        raise ValueError(f"--gap must be at least {MIN_REQUEST_GAP_SECONDS} seconds")
+    if (args.sweep_interval or args.pulse_interval) and not args.terms:
+        raise ValueError("Sweep and pulse need at least one term code")
+    for channel, (_, minimum) in OBSERVATION_INTERVALS.items():
+        interval = getattr(args, f"{channel}_interval")
+        if interval != 0 and interval < minimum:
+            raise ValueError(f"{channel.capitalize()} interval must be 0 or at least {minimum} seconds")
+    if not (args.sweep_interval or args.pulse_interval or args.watch_interval):
+        raise ValueError("Enable at least one channel")
+
+
 def arguments():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="local SQLite database")
-    commands = parser.add_subparsers(dest="command", required=True)
+    parser = argparse.ArgumentParser(description="KeanOmniscient public course catalog observer",
+                                     epilog="Run without a command to open the interactive workspace.")
+    parser.add_argument("--db", type=Path, default=default_db(), help="local SQLite database")
+    commands = parser.add_subparsers(dest="command")
     serve = commands.add_parser("serve", help="open the legacy loopback-only web view")
     serve.add_argument("--port", type=int, default=8765)
     commands.add_parser("catalog", help="list publicly searchable terms, subjects and locations")
-    terminal = commands.add_parser("term", help="open the dense observation terminal")
+    terminal = commands.add_parser("term", help="open the interactive workspace")
     terminal.add_argument("--once", action="store_true", help="print one plain-text frame and exit")
 
     def scope_args(command, interval=900):
@@ -400,9 +433,9 @@ def arguments():
     observer.add_argument("--term", dest="terms", action="append", default=[], type=code)
     observer.add_argument("--subject", dest="subjects", action="append", default=[], type=code)
     observer.add_argument("--location", dest="locations", action="append", default=[], type=code)
-    observer.add_argument("--sweep-interval", type=int, default=1800, help="seconds; 0 disables sweeps")
-    observer.add_argument("--pulse-interval", type=int, default=300, help="seconds; 0 disables pulses")
-    observer.add_argument("--watch-interval", type=int, default=120, help="seconds; 0 disables watching")
+    for channel, (default, minimum) in OBSERVATION_INTERVALS.items():
+        observer.add_argument(f"--{channel}-interval", type=int, default=default,
+                              help=f"seconds, minimum {minimum} (default {default}). 0 disables {channel}.")
     observer.add_argument("--gap", type=float, default=DEFAULT_REQUEST_GAP_SECONDS)
     doctor = commands.add_parser("doctor", help="check database and collector health")
     doctor.add_argument("--repair", action="store_true", help="mark stalled scans as failed")
@@ -411,20 +444,13 @@ def arguments():
     if args.command in ("collect", "pulse", "watch"):
         if args.rounds < 0 or args.interval < 1:
             parser.error("--rounds must be nonnegative and --interval must be positive")
-        if args.gap < MIN_REQUEST_GAP_SECONDS:
+        if not isfinite(args.gap) or args.gap < MIN_REQUEST_GAP_SECONDS:
             parser.error(f"--gap must be at least {MIN_REQUEST_GAP_SECONDS} seconds")
     if args.command == "observe":
-        if args.gap < MIN_REQUEST_GAP_SECONDS:
-            parser.error(f"--gap must be at least {MIN_REQUEST_GAP_SECONDS} seconds")
-        if (args.sweep_interval or args.pulse_interval) and not args.terms:
-            parser.error("observe sweeps and pulses need at least one --term")
-        for label, value, minimum in (("--sweep-interval", args.sweep_interval, 300),
-                                      ("--pulse-interval", args.pulse_interval, 60),
-                                      ("--watch-interval", args.watch_interval, 60)):
-            if value < 0 or 0 < value < minimum:
-                parser.error(f"{label} must be 0 or at least {minimum} seconds")
-        if not (args.sweep_interval or args.pulse_interval or args.watch_interval):
-            parser.error("at least one channel interval must be positive")
+        try:
+            validate_observation(args)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.command == "serve" and not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     return args
@@ -432,16 +458,17 @@ def arguments():
 
 def main():
     args = arguments()
+    args.db = args.db.expanduser().resolve()
     if args.command == "serve":
-        store = Store(args.db.resolve())
+        store = Store(args.db)
         with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(store)) as server:
             print(f"KeanOmniscient web view - http://127.0.0.1:{args.port}", flush=True)
             server.serve_forever()
         return 0
-    if args.command == "term":
+    if args.command in (None, "term"):
         from terminal import main as terminal_main
-        return terminal_main(args.db.resolve(), once=args.once)
-    store = Store(args.db.resolve())
+        return terminal_main(args.db, once=getattr(args, "once", False))
+    store = Store(args.db)
     if args.command == "doctor":
         print(json.dumps(store.doctor(repair=args.repair), indent=2, ensure_ascii=False))
         return 0
@@ -468,8 +495,12 @@ def main():
     return 0
 
 
-if __name__ == "__main__":
+def cli():
     try:
-        raise SystemExit(main())
+        return main()
     except KeyboardInterrupt:
-        raise SystemExit(130) from None
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "keanomniscient"
+version = "0.2.0"
+description = "Terminal workspace for observing the public KeanWISE course catalog"
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
+
+[project.scripts]
+keanomniscient = "omniscient:cli"
+
+[tool.setuptools]
+py-modules = ["omniscient", "catalog", "store", "terminal"]
+packages = ["keanomniscient"]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.package-data]
+keanomniscient = ["*.tcss", "web/*"]

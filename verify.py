@@ -1,10 +1,12 @@
-"""Offline, deterministic checks for the KO-01 review fixes. Run: python verify.py
+"""Offline checks for the observer and terminal workspace. Run: python verify.py
 
 Every check uses a temporary SQLite file and stubbed catalog replies; no network
 requests are made and no production data is touched.
 """
 
+from asyncio import run
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 from runpy import run_module
 from tempfile import TemporaryDirectory
@@ -42,6 +44,70 @@ def pulse_page(observed_at, items, opened, waitlisted):
     meta.update(total_items=items, total_pages=1, open_sections=opened,
                 open_and_waitlisted=waitlisted)
     return Page(1, [], {"observed_at": observed_at, "rtt_ms": 1, "page": 1, "rows": 0}, meta)
+
+
+async def verify_terminal(db, scope, t0, t1):
+    from rich.console import Console
+    from textual.command import CommandPalette
+    from textual.widgets import Button
+
+    from keanomniscient.screens import Details, ObservationForm, local_time
+    from keanomniscient.tui import Workspace
+
+    app = Workspace(db)
+    store = app.store
+    with patch("requests.Session.request") as request:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("/")
+            check("slash discovers commands", isinstance(app.screen, CommandPalette))
+            await pilot.press("escape", "enter")
+            check("Enter opens section history", isinstance(app.screen, Details))
+            output = StringIO()
+            Console(file=output, width=90).print(app.screen.body)
+            written = store.events(section="A", limit=1)[0]["created_at"]
+            check("history renders all three event timestamps",
+                  all(local_time(stamp, full=True) in output.getvalue() for stamp in (t0, t1, written)))
+            await pilot.press("escape")
+
+            scan = store.start(scope)
+            store.record_page(scan, page(1, [row("B", utcnow())]), None, set(), 1)
+            store.finish(scan, [], 1, None, set())
+            await pilot.press("f5")
+            table = app.query_one("#section-table")
+            check("refresh keeps the selected section", table.selected_key() == "A" and table.cursor_row == 1)
+
+            await pilot.press("2", "3", "4")
+            check("keyboard view switches keep the requested tab", app.query_one("#views").active == "collector")
+            await pilot.click("#start-collection")
+            await pilot.pause()
+            check("collection settings open", isinstance(app.screen, ObservationForm))
+            submit = app.screen.query_one("#submit-plan", Button)
+            check("collection form fits an 80×24 terminal", 0 < submit.region.height and submit.region.bottom <= 24)
+            check("launch and configuration send no catalog requests", request.call_count == 0)
+
+            scan = store.start(scope, kind="pulse")
+            future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="milliseconds")
+            store.fail(scan, "429", 1, future)
+            with patch.object(omniscient, "cooldown", wraps=omniscient.cooldown) as cooldown:
+                submit.press()
+                for _ in range(40):
+                    if cooldown.called:
+                        break
+                    await pilot.pause(0.05)
+                check("collection reached cooldown", cooldown.called, app.collector_result)
+                try:
+                    with omniscient.collector_lock(db):
+                        check("collection holds the database lock during cooldown", False)
+                except omniscient.CollectorBusy:
+                    check("collection holds the database lock during cooldown", True)
+            await pilot.press("ctrl+c")
+            for _ in range(40):
+                if app.collector is None:
+                    break
+                await pilot.pause(0.05)
+            with omniscient.collector_lock(db):
+                check("stop releases the lock without bypassing cooldown",
+                      request.call_count == 0 and app.collector is None and store.retry_at() == future)
 
 
 def main():
@@ -158,12 +224,12 @@ def main():
         original_watch = omniscient.watch_round
         calls = []
 
-        def fake_pulse(store_arg, catalog_arg, scope_arg, interval):
+        def fake_pulse(store_arg, catalog_arg, scope_arg, interval, *, emit):
             check("observe uses the experiment pulse scope", scope_arg == scope)
             observed.append(("pulse", catalog_arg, interval))
             return 0, interval
 
-        def fake_watch(store_arg, catalog_arg, interval):
+        def fake_watch(store_arg, catalog_arg, interval, *, emit):
             observed.append(("watch", catalog_arg, interval))
             return 0, interval
 
@@ -235,27 +301,7 @@ def main():
                   and rejected["requests"] == 1 and rejected["error"] == "Public catalog HTTP 403"
                   and bool(rejected["retry_at"]) == bool(headers))
 
-        # 9. TUI displays all event times and keeps the selected section visible.
-        from terminal import Console
-
-        console = Console(db, color=False, width=120, height=40)
-        console.rows = full_rows
-        detail = "\n".join(console.detail_frame())
-        written_at = store.events(section="A", limit=1)[0]["created_at"]
-        check("TUI detail renders event timestamps", f"OBS {t1[:19]}" in detail
-              and f"PREV {t0[:19]}" in detail and f"WRT {written_at[:19]}" in detail)
-        console.rows = [row(name, utcnow()) for name in ("A", "B", "C")]
-        console.selected = 1
-        shifted = [row(name, utcnow()) for name in ("B", "C", "A")]
-        console.store.latest = lambda **kwargs: (3, shifted)
-        console.refresh()
-        check("TUI preserves selection", console.rows[console.selected]["section_id"] == "B")
-        console.rows = [row(str(index), utcnow()) for index in range(20)]
-        console.table_capacity = 3
-        console.selected = 9
-        console.ensure_visible()
-        check("TUI keeps selection visible", 0 < console.table_offset
-              and console.table_offset <= console.selected < console.table_offset + 3)
+        run(verify_terminal(db, scope, t0, t1))
 
     print("all deterministic checks passed")
 

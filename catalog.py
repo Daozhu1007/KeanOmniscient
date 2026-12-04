@@ -225,11 +225,12 @@ def normalize_section(section, observed_at, scope):
 
 
 class Catalog:
-    def __init__(self, gap=DEFAULT_REQUEST_GAP_SECONDS):
+    def __init__(self, gap=DEFAULT_REQUEST_GAP_SECONDS, *, pause=None):
         self.session = requests.Session()
         self.session.trust_env = False
         self.session.headers["User-Agent"] = "KeanOmniscient/0.2 (public course catalog observer)"
         self.gap = max(MIN_REQUEST_GAP_SECONDS, float(gap))
+        self.pause = pause or sleep
         self.last_request = float("-inf")
         self.requests = 0
 
@@ -239,7 +240,7 @@ class Catalog:
     def request(self, method, url, **kwargs):
         response = None
         for attempt in range(3):
-            sleep(max(0, self.last_request + self.gap - monotonic()))
+            self.pause(max(0, self.last_request + self.gap - monotonic()))
             self.last_request = monotonic()
             self.requests += 1
             started_at = utcnow()
@@ -249,7 +250,7 @@ class Catalog:
             except requests.exceptions.RequestException as exc:
                 if attempt == 2:
                     raise CatalogError(f"Catalog connection failed ({type(exc).__name__})") from None
-                sleep(2 * (attempt + 1))
+                self.pause(2 * (attempt + 1))
         observed_at = utcnow()
         elapsed_ms = round((monotonic() - self.last_request) * 1000)
         status = response.status_code

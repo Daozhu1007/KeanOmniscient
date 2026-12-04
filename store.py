@@ -461,7 +461,7 @@ class Store:
                     FROM observations o) WHERE rn = 1"""
         with self.connection() as conn:
             total = conn.execute(f"SELECT COUNT(*) FROM ({ranked}){where}", params).fetchone()[0]
-            rows = conn.execute(f"SELECT * FROM ({ranked}){where} ORDER BY {order} LIMIT ? OFFSET ?",
+            rows = conn.execute(f"SELECT * FROM ({ranked}){where} ORDER BY {order}, section_id LIMIT ? OFFSET ?",
                                 (*params, limit, offset))
             return total, [dict(row) for row in rows]
 
@@ -586,6 +586,21 @@ class Store:
     def watchlist(self):
         with self.connection() as conn:
             return [dict(row) for row in conn.execute("SELECT * FROM watchlist ORDER BY name, term")]
+
+    def observed_terms(self):
+        with self.connection() as conn:
+            return [row[0] for row in conn.execute(
+                "SELECT DISTINCT term FROM observations WHERE term <> '' ORDER BY term DESC")]
+
+    def watched_sections(self):
+        with self.connection() as conn:
+            rows = conn.execute("""SELECT * FROM (
+                        SELECT w.*, o.section_id, o.available, o.waitlisted, o.observed_at,
+                               ROW_NUMBER() OVER (PARTITION BY w.name, w.term
+                                   ORDER BY o.observed_at DESC, o.scan_id DESC) AS rank
+                        FROM watchlist w LEFT JOIN observations o ON o.name = w.name AND o.term = w.term
+                    ) WHERE rank = 1 ORDER BY name, term""")
+            return [dict(row) for row in rows]
 
     def watch_add(self, name, term):
         with self.connection() as conn:
