@@ -16,6 +16,7 @@ Screen {
 }
 #main.narrow { padding: 1 2 0 2; }
 Horizontal { height: 1; }
+#masthead { height: 2; border-bottom: solid ansi_bright_black; }
 #brand, #picker-title {
     text-style: bold;
     color: ansi_cyan;
@@ -23,8 +24,8 @@ Horizontal { height: 1; }
 }
 #state, #count, #interval, #seconds { width: auto; }
 
-#controls { margin: 2 0 1 0; }
-.short #controls { margin: 1 0 0 0; }
+#controls { margin: 1 0 1 0; }
+.short #controls { margin: 0 0 0 0; }
 
 Button, Button:ansi.-style-default {
     border: none !important;
@@ -77,7 +78,7 @@ Button.running:focus, Button:ansi.-style-default.running:focus {
 #courses:focus, #activity:focus { scrollbar-color: ansi_cyan; }
 #activity { height: 1fr; padding-top: 1; }
 .short #activity { padding: 0; }
-#footer { height: 1; margin-top: 1; }
+#footer { height: 2; margin-top: 1; border-top: solid ansi_bright_black; }
 #last { width: 1fr; }
 #count { text-style: dim; }
 

@@ -46,6 +46,8 @@ ZH = {
     "Press Enter to search": "按回车查课", "Search to retry": "点击查找重试",
     "Monitoring started": "已开始监控", "Monitoring stopped": "已停止监控",
     "Last checked": "上次检查", "Last checked {n}s ago": "{n} 秒前检查",
+    "Last checked {n}s ago · next check in {m}s": "{n} 秒前检查 · {m} 秒后再次检查",
+    "Last checked {n}s ago · checking…": "{n} 秒前检查 · 正在检查…",
     "Waiting for the first check…": "正在等待首次检查…", "Enter at least 5 seconds.": "间隔至少为 5 秒。",
     "Covered": "覆盖", "Ever seen": "累计", "Seen ≤30m": "近30分钟", "Stale": "过期",
     "Latest": "最新", "Has seats": "有余位", "Full": "无余位", "Unknown": "未知", "Missing": "缺席",

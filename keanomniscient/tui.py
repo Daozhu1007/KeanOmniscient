@@ -168,16 +168,26 @@ class Workspace(App):
         self.main.query_one("#count", Label).update(self.t(key).format(n=count))
 
     def show_time(self):
-        if self.checked:
+        t = self.t
+        running = self.stop_request is not None and self.state in ("Starting", "Running")
+        if running and self.checked:
             elapsed = int(age_seconds(self.checked))
-            label = (self.t("Last checked {n}s ago").format(n=elapsed) if elapsed < 60
-                     else self.t("Last checked") + "  " + local_time(self.checked))
+            if elapsed < 60:
+                remain = max(0, self.seconds - elapsed)
+                label = (t("Last checked {n}s ago · next check in {m}s").format(n=elapsed, m=remain)
+                         if remain else t("Last checked {n}s ago · checking…").format(n=elapsed))
+            else:
+                label = t("Last checked") + "  " + local_time(self.checked)
+        elif self.checked:
+            elapsed = int(age_seconds(self.checked))
+            label = (t("Last checked {n}s ago").format(n=elapsed) if elapsed < 60
+                     else t("Last checked") + "  " + local_time(self.checked))
         elif self.stop_request is not None:
-            label = self.t("Waiting for the first check…")
+            label = t("Waiting for the first check…")
         else:
             last = max((r.get("observed_at") or "" for r in self.courses), default="")
-            label = (self.t("Last checked") + "  " + local_time(last) if last else
-                     self.t("Enter to start") if self.courses else self.t("Enter to select courses"))
+            label = (t("Last checked") + "  " + local_time(last) if last else
+                     t("Enter to start") if self.courses else t("Enter to select courses"))
         self.main.query_one("#last", Label).update(Text(label, style="dim"))
 
     def action_language(self):
