@@ -43,7 +43,10 @@ Button:focus, Button:ansi.-style-default:focus {
     color: ansi_black;
     text-style: bold;
 }
-Button.running:focus { background: ansi_red; color: ansi_white; }
+Button.running:focus, Button:ansi.-style-default.running:focus {
+    background: ansi_red;
+    color: ansi_white;
+}
 #toggle, #confirm { min-width: 11; margin-right: 2; text-style: bold; }
 #toggle:disabled, #interval:disabled { text-style: dim; }
 #interval-label, #selected-count {
