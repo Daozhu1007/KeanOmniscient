@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from math import ceil
+import re
 from time import monotonic, sleep
 from urllib.parse import urlencode
 
@@ -25,6 +26,24 @@ ADVANCED_SEARCH = ORIGIN + "/Student/Courses/GetCatalogAdvancedSearch"
 PAGE_SIZE = 30
 DEFAULT_REQUEST_GAP_SECONDS = 5.0
 MIN_REQUEST_GAP_SECONDS = 1.0
+
+
+def course_keyword(value):
+    """Convert the forms shown in KeanWISE and on a timetable to catalog spelling."""
+    match = re.fullmatch(r"([A-Z]{2,10})?[ *-]*(\d{3,5})(?:[ *-]+([A-Z0-9]+)|([A-Z][A-Z0-9]*))?",
+                         value.strip().upper())
+    if not match:
+        return ""
+    subject, number, section, suffix = match.groups()
+    return "*".join(part for part in (subject, number, section or suffix) if part)
+
+
+def course_matches(row, keyword):
+    parts = keyword.split("*")
+    numbered = parts[0].isdecimal()
+    field = "course" if len(parts) == (1 if numbered else 2) else "name"
+    name = row[field].upper()
+    return (name.partition("*")[2] if numbered else name) == keyword
 
 
 def utcnow():
@@ -127,13 +146,16 @@ def number(value, section_id, name, anomalies, *, signed=False):
     parsed = None
     if type(value) is int:
         parsed = value
-    elif isinstance(value, str) and value.strip().isascii() and value.strip().lstrip("+-").isdecimal():
+    elif isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]{1,18}", value.strip()):
         parsed = int(value.strip())
         anomalies.append(Anomaly(section_id, name, value[:80], "string_integer"))
     elif isinstance(value, float) and value.is_integer():
         parsed = int(value)
         anomalies.append(Anomaly(section_id, name, str(value), "float_integer"))
     if parsed is not None:
+        if not -(2**63) <= parsed < 2**63:
+            anomalies.append(Anomaly(section_id, name, str(raw)[:80], "invalid_integer"))
+            return None
         if parsed < 0 and not signed:
             anomalies.append(Anomaly(section_id, name, str(raw)[:80], "negative_value"))
             return None
@@ -228,7 +250,7 @@ class Catalog:
     def __init__(self, gap=DEFAULT_REQUEST_GAP_SECONDS, *, pause=None):
         self.session = requests.Session()
         self.session.trust_env = False
-        self.session.headers["User-Agent"] = "KeanOmniscient/0.2 (public course catalog observer)"
+        self.session.headers["User-Agent"] = "KeanOmniscient/0.3 (public course catalog observer)"
         self.gap = max(MIN_REQUEST_GAP_SECONDS, float(gap))
         self.pause = pause or sleep
         self.last_request = float("-inf")
@@ -321,9 +343,10 @@ class Catalog:
             anomalies.extend(row_anomalies)
         return Page(number, rows, reply.timing(number, len(rows)), meta, anomalies)
 
-    def iter_pages(self, scope, progress=None):
+    def iter_pages(self, scope, progress=None, *, headers=None):
         """Yield each page as soon as it is received; no full-sweep barrier."""
-        headers = self.guest_headers(scope)
+        if headers is None:
+            headers = self.guest_headers(scope)
         total = None
         seen = set()
         number = 1
@@ -341,7 +364,7 @@ class Catalog:
                     raise CatalogError("A section appeared twice across pages", halt=True)
                 seen.add(row["section_id"])
             if progress:
-                progress(number, page.meta["total_pages"], len(page.rows), total)
+                progress(number, page.meta["total_pages"], len(seen), total)
             yield page
             if number >= page.meta["total_pages"]:
                 break
@@ -374,10 +397,9 @@ class Catalog:
         """
         terms = sorted({term for _, term in entries})
         if not terms:
-            return []
+            return
         scope = {"terms": terms, "subjects": [], "locations": []}
         headers = self.guest_headers(scope)
-        found = []
         for name, term in entries:
             criteria = {
                 **scope, "terms": [term],
@@ -387,10 +409,12 @@ class Catalog:
             reply = self.request("POST", SEARCH_CRITERIA, json=criteria, headers=headers)
             data = reply.json()
             items = data.get("Sections")
-            if not isinstance(items, list):
+            if not isinstance(items, list) or data.get("ErrorMessage"):
                 raise CatalogError("Unexpected keyword search response", halt=True)
             row, anomalies = None, []
             for source in items:
+                if not isinstance(source, dict):
+                    raise CatalogError("Unexpected section row", halt=True)
                 if public_text(source.get("SectionNameDisplay")) != name:
                     continue
                 candidate, row_anomalies = normalize_section(source, reply.observed_at,
@@ -398,5 +422,45 @@ class Catalog:
                 if candidate["term"] == term:
                     row, anomalies = candidate, row_anomalies
                     break
-            found.append((name, term, row, reply.timing(0, len(items)), anomalies))
-        return found
+            yield name, term, row, reply.timing(0, len(items)), anomalies
+
+
+class MonitorCatalog(Catalog):
+    """One guest session for the picker and all targeted requests."""
+
+    headers = None
+
+    def session_headers(self):
+        if self.headers is None:
+            self.headers = self.guest_headers({"terms": [], "subjects": [], "locations": []})
+        return self.headers
+
+    def terms(self):
+        data = self.request("GET", ADVANCED_SEARCH, headers=self.session_headers()).json()
+        items = data.get("Terms")
+        terms = {}
+        for item in items if isinstance(items, list) else ():
+            if isinstance(item, dict) and (code := public_text(item.get("Item1"))):
+                terms[code] = public_text(item.get("Item2")) or code
+        if not terms:
+            raise CatalogError("No terms returned by the catalog", halt=True)
+        return list(reversed(terms.items()))
+
+    def search(self, term, keyword):
+        if not term or not keyword:
+            raise ValueError("A term and course number are required")
+        scope = {"terms": [term], "subjects": [], "locations": [], "keyword": keyword}
+        return [row for page in self.iter_pages(scope, headers=self.session_headers())
+                for row in page.rows if course_matches(row, keyword)]
+
+    def section_batch(self, entries):
+        expected = {row["section_id"]: row["term"] for row in entries}
+        if not 1 <= len(entries) <= PAGE_SIZE or len(expected) != len(entries) or not all(expected):
+            raise ValueError("Expected 1–30 distinct sections")
+        scope = {"terms": sorted(set(expected.values())), "subjects": [], "locations": [],
+                 "sectionIds": list(expected)}
+        page = self.fetch_page(scope, self.session_headers(), 1)
+        if page.meta["total_pages"] > 1 or any(
+                expected.get(row["section_id"]) != row["term"] for row in page.rows):
+            raise CatalogError("Unexpected sections in targeted response", halt=True)
+        return page

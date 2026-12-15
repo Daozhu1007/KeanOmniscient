@@ -10,17 +10,21 @@ from math import isfinite
 import os
 from pathlib import Path
 import re
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
 
 from catalog import (Catalog, CatalogError, DEFAULT_REQUEST_GAP_SECONDS,
                      MIN_REQUEST_GAP_SECONDS, Page)
 from store import Store
+from keanomniscient.i18n import Translator
+from keanomniscient.scheduler import INTERVALS as OBSERVATION_INTERVALS, run_channels
 
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DB = ROOT / "data" / "observations.sqlite3"
-OBSERVATION_INTERVALS = {"sweep": (1800, 300), "pulse": (300, 60), "watch": (120, 60)}
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -137,20 +141,28 @@ def collect_round(store, catalog, scope, interval, *, emit=report):
         raise
 
 
-def collect(store, catalog, args):
-    scope = scope_of(args)
+def repeating_rounds(store, catalog, args, run, *scope):
+    t = Translator(args.lang)
+
+    def emit(line):
+        report(t.log(line))
+
     with collector_lock(store.path):
         store.abandon_incomplete(stale_seconds=max(600, args.gap * 30))
         round_number = 0
         failed = False
         while args.rounds == 0 or round_number < args.rounds:
-            cooldown(store)
+            cooldown(store, emit=emit)
             round_number += 1
-            failed, delay = collect_round(store, catalog, scope, args.interval)
+            failed, delay = run(store, catalog, *scope, args.interval, emit=emit)
             if args.rounds == 0 or round_number < args.rounds:
-                print(f"  waiting {delay} seconds", flush=True)
+                emit(f"  waiting {delay} seconds")
                 sleep(delay)
         return 1 if failed else 0
+
+
+def collect(store, catalog, args):
+    return repeating_rounds(store, catalog, args, collect_round, scope_of(args))
 
 
 def pulse_round(store, catalog, scope, interval, *, emit=report):
@@ -180,19 +192,7 @@ def pulse_round(store, catalog, scope, interval, *, emit=report):
 
 
 def pulse(store, catalog, args):
-    scope = scope_of(args)
-    with collector_lock(store.path):
-        store.abandon_incomplete(stale_seconds=max(600, args.gap * 30))
-        round_number = 0
-        failed = False
-        while args.rounds == 0 or round_number < args.rounds:
-            cooldown(store)
-            round_number += 1
-            failed, delay = pulse_round(store, catalog, scope, args.interval)
-            if args.rounds == 0 or round_number < args.rounds:
-                print(f"  waiting {delay} seconds", flush=True)
-                sleep(delay)
-        return 1 if failed else 0
+    return repeating_rounds(store, catalog, args, pulse_round, scope_of(args))
 
 
 def watch_round(store, catalog, interval, *, emit=report):
@@ -210,7 +210,9 @@ def watch_round(store, catalog, interval, *, emit=report):
             if row is None:
                 emit(f"  {name} ({term}): not returned by the catalog")
                 continue
-            page = Page(0, [row], timing, page_meta_stub([row]), row_anomalies)
+            meta = page_meta_stub([row])
+            meta["total_items"] = len(entries)
+            page = Page(0, [row], timing, meta, row_anomalies)
             events += store.record_page(scan, page, None, seen, catalog.requests - initial_requests)
             anomalies += len(row_anomalies)
             found += 1
@@ -235,6 +237,7 @@ def watch_round(store, catalog, interval, *, emit=report):
 
 
 def watch(store, catalog, args):
+    t = Translator(args.lang)
     entries = store.watchlist()
     if args.list:
         for item in entries:
@@ -242,33 +245,22 @@ def watch(store, catalog, args):
         return 0
     if args.add:
         if not args.term:
-            print("watch --add needs --term", flush=True)
+            print(t("watch --add needs --term"), flush=True)
             return 1
         store.watch_add(args.add, args.term)
-        print(f"watching {args.add} ({args.term})")
+        print(f"{t('watching')} {args.add} ({args.term})")
         return 0
     if args.remove:
         store.watch_remove(args.remove, args.term)
-        print(f"removed {args.remove}")
+        print(f"{t('removed')} {args.remove}")
         return 0
     if not entries:
-        print("Watchlist is empty. Add one with: keanomniscient watch --add 'CPS*1032*W01' --term 2027SPW")
+        print(t("Watchlist is empty."), "keanomniscient watch --add 'CPS*1032*W01' --term 2027SPW")
         return 1
-    with collector_lock(store.path):
-        store.abandon_incomplete(stale_seconds=max(600, args.gap * 30))
-        round_number = 0
-        failed = False
-        while args.rounds == 0 or round_number < args.rounds:
-            cooldown(store)
-            round_number += 1
-            failed, delay = watch_round(store, catalog, args.interval)
-            if args.rounds == 0 or round_number < args.rounds:
-                print(f"  waiting {delay} seconds", flush=True)
-                sleep(delay)
-        return 1 if failed else 0
+    return repeating_rounds(store, catalog, args, watch_round)
 
 
-def observe(store, catalog, args, *, pause=None, emit=report):
+def observe(store, catalog, args, *, pause=None, emit=report, on_schedule=None):
     """Run all channels in one process with one session, budget and cooldown.
 
     Channels are serialised: the catalog gap is shared by a single Catalog
@@ -296,20 +288,9 @@ def observe(store, catalog, args, *, pause=None, emit=report):
          + " ".join(f"{name}/{interval}s" for name, interval, _, _ in channels))
     with collector_lock(store.path):
         store.abandon_incomplete(stale_seconds=max(600, args.gap * 30))
-        started = monotonic()
-        due = {name: started + stagger for name, _, stagger, _ in channels}
-        while True:
-            if pause is not None:
-                pause(0)
-            cooldown(store, pause=pause, emit=emit)
-            name, interval, _, run = min(channels, key=lambda channel: due[channel[0]])
-            wait = due[name] - monotonic()
-            if wait > 0:
-                (pause or sleep)(min(wait, 5))
-                continue
-            _, delay = run()
-            due[name] = monotonic() + max(delay, interval)
-            emit(f"  next {name} in {due[name] - monotonic():.0f}s")
+        run_channels(channels, clock=monotonic, wait=pause or sleep, cancel=pause, emit=emit,
+                     check_cooldown=lambda: cooldown(store, pause=pause, emit=emit),
+                     on_schedule=on_schedule)
 
 
 def handler_for(store):
@@ -397,14 +378,52 @@ def validate_observation(args):
 
 
 def arguments():
-    parser = argparse.ArgumentParser(description="KeanOmniscient public course catalog observer",
+    # Resolve the locale before argparse formats help or validation errors.
+    preview = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    preview.add_argument("--lang", default="en")
+    t = Translator(preview.parse_known_args()[0].lang)
+
+    class LocalParser(argparse.ArgumentParser):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            for group in self._action_groups:
+                group.title = t(group.title)
+            self.description = t(self.description)
+            self.epilog = t(self.epilog)
+
+        def add_argument(self, *args, **kwargs):
+            if kwargs.get("help"):
+                kwargs["help"] = t.error(kwargs["help"])
+            return super().add_argument(*args, **kwargs)
+
+        def format_usage(self):
+            text = super().format_usage()
+            return text.replace("usage: ", "用法：") if t.lang == "zh" else text
+
+        def format_help(self):
+            text = super().format_help()
+            return text.replace("usage: ", "用法：") if t.lang == "zh" else text
+
+        def error(self, message):
+            if t.lang == "zh":
+                self.print_usage(sys.stderr)
+                self.exit(2, f"{self.prog} 错误：{t.error(message)}\n")
+            super().error(message)
+
+    parser = LocalParser(description="KeanOmniscient public course catalog observer",
                                      epilog="Run without a command to open the interactive workspace.")
-    parser.add_argument("--db", type=Path, default=default_db(), help="local SQLite database")
+    parser.add_argument("--lang", choices=("en", "zh"), default="en", help="interface language")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--db", type=Path, help=t("local SQLite database"))
+    source.add_argument("--sample", action="store_const", const="cps",
+                        help=t("open the bundled CPS history offline in a temporary database"))
+    source.add_argument("--sample-dec3", action="store_const", const="dec3", dest="sample",
+                        help=t("open the independent December 3 experiment offline"))
     commands = parser.add_subparsers(dest="command")
-    serve = commands.add_parser("serve", help="open the legacy loopback-only web view")
+    serve = commands.add_parser("serve", help=t("open the legacy loopback-only web view"))
     serve.add_argument("--port", type=int, default=8765)
-    commands.add_parser("catalog", help="list publicly searchable terms, subjects and locations")
-    terminal = commands.add_parser("term", help="open the interactive workspace")
+    commands.add_parser("catalog", help=t("list publicly searchable terms, subjects and locations"))
+    terminal = commands.add_parser("term", help=t("open the interactive workspace"))
     terminal.add_argument("--once", action="store_true", help="print one plain-text frame and exit")
 
     def scope_args(command, interval=900):
@@ -416,11 +435,11 @@ def arguments():
         command.add_argument("--gap", type=float, default=DEFAULT_REQUEST_GAP_SECONDS,
                              help=f"minimum seconds between catalog requests (default {DEFAULT_REQUEST_GAP_SECONDS})")
 
-    capture = commands.add_parser("collect", help="incremental section sweeps")
+    capture = commands.add_parser("collect", help=t("incremental section sweeps"))
     scope_args(capture)
-    beat = commands.add_parser("pulse", help="cheap scope-level aggregate polling")
+    beat = commands.add_parser("pulse", help=t("cheap scope-level aggregate polling"))
     scope_args(beat, interval=60)
-    watching = commands.add_parser("watch", help="maintain and poll a section watchlist")
+    watching = commands.add_parser("watch", help=t("maintain and poll a section watchlist"))
     watching.add_argument("--add", metavar="NAME", help="section name to watch (use --term for its term)")
     watching.add_argument("--term", type=code)
     watching.add_argument("--remove")
@@ -429,7 +448,7 @@ def arguments():
     watching.add_argument("--rounds", type=int, default=1)
     watching.add_argument("--interval", type=int, default=45)
     watching.add_argument("--gap", type=float, default=DEFAULT_REQUEST_GAP_SECONDS)
-    observer = commands.add_parser("observe", help="one serial process, one catalog session, shared cooldown")
+    observer = commands.add_parser("observe", help=t("one serial process, one catalog session, shared cooldown"))
     observer.add_argument("--term", dest="terms", action="append", default=[], type=code)
     observer.add_argument("--subject", dest="subjects", action="append", default=[], type=code)
     observer.add_argument("--location", dest="locations", action="append", default=[], type=code)
@@ -437,10 +456,18 @@ def arguments():
         observer.add_argument(f"--{channel}-interval", type=int, default=default,
                               help=f"seconds, minimum {minimum} (default {default}). 0 disables {channel}.")
     observer.add_argument("--gap", type=float, default=DEFAULT_REQUEST_GAP_SECONDS)
-    doctor = commands.add_parser("doctor", help="check database and collector health")
+    doctor = commands.add_parser("doctor", help=t("check database and collector health"))
     doctor.add_argument("--repair", action="store_true", help="mark stalled scans as failed")
 
     args = parser.parse_args()
+    if args.command == "watch":
+        for option in ("add", "remove"):
+            if (name := getattr(args, option)) is not None:
+                if not name.strip():
+                    parser.error(t("Enter the section name as it appears in the catalog."))
+                setattr(args, option, name.strip().upper())
+    if args.sample and args.command not in (None, "term", "doctor"):
+        parser.error("Samples only support the workspace, term and doctor. Collection is disabled.")
     if args.command in ("collect", "pulse", "watch"):
         if args.rounds < 0 or args.interval < 1:
             parser.error("--rounds must be nonnegative and --interval must be positive")
@@ -458,16 +485,35 @@ def arguments():
 
 def main():
     args = arguments()
-    args.db = args.db.expanduser().resolve()
+    try:
+        return run_command(args)
+    except (OSError, sqlite3.Error, CollectorBusy) as error:
+        print(Translator(args.lang).error(error), file=sys.stderr)
+        return 1
+
+
+def run_command(args):
+    if args.sample:
+        from keanomniscient.samples import load_sample
+
+        with TemporaryDirectory(prefix="kean-") as folder:
+            args.db = Path(folder) / (args.sample + ".sqlite3")
+            load_sample(args.db, args.sample)
+            return dispatch(args)
+    args.db = (args.db or default_db()).expanduser().resolve()
+    return dispatch(args)
+
+
+def dispatch(args):
     if args.command == "serve":
         store = Store(args.db)
         with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(store)) as server:
-            print(f"KeanOmniscient web view - http://127.0.0.1:{args.port}", flush=True)
+            print(f"{Translator(args.lang)('KeanOmniscient web view')} - http://127.0.0.1:{args.port}", flush=True)
             server.serve_forever()
         return 0
     if args.command in (None, "term"):
         from terminal import main as terminal_main
-        return terminal_main(args.db, once=getattr(args, "once", False))
+        return terminal_main(args.db, once=getattr(args, "once", False), lang=args.lang, sample=bool(args.sample))
     store = Store(args.db)
     if args.command == "doctor":
         print(json.dumps(store.doctor(repair=args.repair), indent=2, ensure_ascii=False))
@@ -486,9 +532,10 @@ def main():
         if args.command == "watch":
             return watch(store, catalog, args)
         if args.command == "observe":
-            return observe(store, catalog, args)
+            t = Translator(args.lang)
+            return observe(store, catalog, args, emit=lambda line: report(t.log(line)))
     except CatalogError as exc:
-        print(str(exc), flush=True)
+        print(Translator(args.lang).error(exc), flush=True)
         return 1
     finally:
         catalog.close()

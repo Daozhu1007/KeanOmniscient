@@ -2,6 +2,8 @@
 
 观测日期为 2026 年 11 月 26 日。本文使用北京时间（UTC+8）。2026 年 12 月 1 日的能力探测与架构调整见 [FINDINGS.md](FINDINGS.md)。
 
+本文保留初次研究时的设计和结论。当前版本的[样本核查](docs/observations.zh.md)和[数据含义](docs/architecture.zh.md)单独维护。
+
 ## 来源与覆盖
 
 | 来源 | 可用内容 | 在项目中的用途 |

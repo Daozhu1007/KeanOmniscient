@@ -46,68 +46,39 @@ def pulse_page(observed_at, items, opened, waitlisted):
     return Page(1, [], {"observed_at": observed_at, "rtt_ms": 1, "page": 1, "rows": 0}, meta)
 
 
-async def verify_terminal(db, scope, t0, t1):
-    from rich.console import Console
-    from textual.command import CommandPalette
-    from textual.widgets import Button
-
-    from keanomniscient.screens import Details, ObservationForm, local_time
+async def verify_terminal(db, scope):
+    from keanomniscient.screens import CoursePicker
     from keanomniscient.tui import Workspace
 
+    store = Store(db)
+    store.watch_add("A", "2027SPW")
     app = Workspace(db)
-    store = app.store
-    with patch("requests.Session.request") as request:
+    store.fail(store.start(scope, kind="watch"), "429", 1, omniscient.retry_stamp(3600))
+    with patch("requests.Session.request", side_effect=AssertionError("Unexpected network")) as request:
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("/")
-            check("slash discovers commands", isinstance(app.screen, CommandPalette))
-            await pilot.press("escape", "enter")
-            check("Enter opens section history", isinstance(app.screen, Details))
-            output = StringIO()
-            Console(file=output, width=90).print(app.screen.body)
-            written = store.events(section="A", limit=1)[0]["created_at"]
-            check("history renders all three event timestamps",
-                  all(local_time(stamp, full=True) in output.getvalue() for stamp in (t0, t1, written)))
+            check("a saved selection focuses Start", app.focused is app.toggle)
+            check("selected changes show both values", "8 → 0" in app.query_one("#activity-rows").content.plain)
+            await pilot.press("tab", "enter")
+            check("open the picker", isinstance(app.screen, CoursePicker))
+            confirm = app.screen.query_one("#confirm")
+            check("picker fits an 80×24 terminal", 0 < confirm.region.height and confirm.region.bottom <= 24)
             await pilot.press("escape")
-
-            scan = store.start(scope)
-            store.record_page(scan, page(1, [row("B", utcnow())]), None, set(), 1)
-            store.finish(scan, [], 1, None, set())
-            await pilot.press("f5")
-            table = app.query_one("#section-table")
-            check("refresh keeps the selected section", table.selected_key() == "A" and table.cursor_row == 1)
-
-            await pilot.press("2", "3", "4")
-            check("keyboard view switches keep the requested tab", app.query_one("#views").active == "collector")
-            await pilot.click("#start-collection")
-            await pilot.pause()
-            check("collection settings open", isinstance(app.screen, ObservationForm))
-            submit = app.screen.query_one("#submit-plan", Button)
-            check("collection form fits an 80×24 terminal", 0 < submit.region.height and submit.region.bottom <= 24)
-            check("launch and configuration send no catalog requests", request.call_count == 0)
-
-            scan = store.start(scope, kind="pulse")
+            check("opening during cooldown sends no requests", request.call_count == 0)
             future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="milliseconds")
-            store.fail(scan, "429", 1, future)
-            with patch.object(omniscient, "cooldown", wraps=omniscient.cooldown) as cooldown:
-                submit.press()
-                for _ in range(40):
-                    if cooldown.called:
-                        break
-                    await pilot.pause(0.05)
-                check("collection reached cooldown", cooldown.called, app.collector_result)
-                try:
-                    with omniscient.collector_lock(db):
-                        check("collection holds the database lock during cooldown", False)
-                except omniscient.CollectorBusy:
-                    check("collection holds the database lock during cooldown", True)
+            store.fail(store.start(scope, kind="watch"), "429", 1, future)
+            await pilot.press("enter")
+            await pilot.pause()
+            check("monitor honors global cooldown", app.state == "Cooldown", app.problem)
+            try:
+                with omniscient.collector_lock(db):
+                    check("monitor holds the database lock during cooldown", False)
+            except omniscient.CollectorBusy:
+                check("monitor holds the database lock during cooldown", True)
             await pilot.press("ctrl+c")
-            for _ in range(40):
-                if app.collector is None:
-                    break
-                await pilot.pause(0.05)
+            await pilot.pause()
             with omniscient.collector_lock(db):
                 check("stop releases the lock without bypassing cooldown",
-                      request.call_count == 0 and app.collector is None and store.retry_at() == future)
+                      request.call_count == 0 and app.stop_request is None and store.retry_at() == future)
 
 
 def main():
@@ -210,7 +181,7 @@ def main():
                 return reply
 
         watch_catalog = WatchCatalog()
-        result = watch_catalog.watch([("B", "2027SPW"), ("C", "2027SPW")])
+        result = list(watch_catalog.watch([("B", "2027SPW"), ("C", "2027SPW")]))
         check("watch request budget", watch_catalog.requests == 3 and len(result) == 2)
         check("watch keeps anomalies", result[0][4] and result[0][4][0].reason == "invalid_integer")
 
@@ -301,7 +272,7 @@ def main():
                   and rejected["requests"] == 1 and rejected["error"] == "Public catalog HTTP 403"
                   and bool(rejected["retry_at"]) == bool(headers))
 
-        run(verify_terminal(db, scope, t0, t1))
+        run(verify_terminal(db, scope))
 
     print("all deterministic checks passed")
 

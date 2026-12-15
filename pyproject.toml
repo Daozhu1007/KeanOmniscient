@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "keanomniscient"
-version = "0.2.0"
-description = "Terminal workspace for observing the public KeanWISE course catalog"
+version = "0.3.0"
+description = "Track changes in the public KeanWISE course catalog from a bilingual terminal"
 readme = "README.md"
 requires-python = ">=3.10"
 dynamic = ["dependencies"]
@@ -22,4 +22,4 @@ include-package-data = false
 dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.package-data]
-keanomniscient = ["*.tcss", "web/*"]
+keanomniscient = ["*.tcss", "web/*", "samples/*.json"]
