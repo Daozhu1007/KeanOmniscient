@@ -66,6 +66,21 @@ def age_seconds(value, now=None):
 class CatalogQueries:
     """Mix into Store to share its connection factory and schema."""
 
+    def overview(self):
+        """Count all section events, independently of the current page and watchlist."""
+        with self.connection() as conn:
+            return dict(conn.execute("""
+                SELECT (SELECT COUNT(*) FROM observations) AS records,
+                       (SELECT MAX(observed_at) FROM observations) AS last_seen,
+                       (SELECT MIN(observed_at) FROM observations) AS first_seen,
+                       COUNT(*) AS changes, COUNT(DISTINCT section_id) AS changed,
+                       COUNT(NULLIF(instr(tags, '"seats_returned"'),0)) AS seats_returned,
+                       COUNT(NULLIF(instr(tags, '"no_seats"'),0)) AS no_seats,
+                       COUNT(NULLIF(instr(changes, '"waitlisted"'),0)) AS waitlist,
+                       COUNT(NULLIF(instr(changes, '"enrolled"'),0)) AS enrolled
+                FROM events WHERE section_id<>''
+            """).fetchone())
+
     def cooldown_reason(self):
         with self.connection() as conn:
             row = conn.execute("SELECT error FROM scans WHERE retry_at IS NOT NULL ORDER BY retry_at DESC LIMIT 1").fetchone()
@@ -197,14 +212,14 @@ class CatalogQueries:
 
     # -- read models -------------------------------------------------------
 
-    def scans(self, limit=None):
+    def scans(self, limit=None, offset=0):
         with self.connection() as conn:
             sql = """SELECT id, scope, kind, status, started_at, finished_at, pages_done, pages_total,
                             rows_seen, rows_total, requests, events, error, retry_at, heartbeat_at
                      FROM scans ORDER BY id DESC"""
             if limit:
-                sql += " LIMIT ?"
-                rows = conn.execute(sql, (limit,))
+                sql += " LIMIT ? OFFSET ?"
+                rows = conn.execute(sql, (limit, offset))
             else:
                 rows = conn.execute(sql)
             return [self.scan_dict(row) for row in rows]
@@ -233,12 +248,12 @@ class CatalogQueries:
         with self.connection() as conn:
             return [self.event_dict(row) for row in conn.execute(sql, params)]
 
-    def section_history(self, section_id, limit=200):
+    def section_history(self, section_id, limit=200, offset=0):
         with self.connection() as conn:
             rows = conn.execute(f"""SELECT o.*, s.scope, s.kind, s.status AS scan_status, {MISSING} AS missing
                                    FROM observations o JOIN scans s ON s.id = o.scan_id
-                                   WHERE o.section_id = ? ORDER BY o.observed_at DESC, o.scan_id DESC LIMIT ?""",
-                                (section_id, limit))
+                                   WHERE o.section_id = ? ORDER BY o.observed_at DESC, o.scan_id DESC LIMIT ? OFFSET ?""",
+                                (section_id, limit, offset))
             return [dict(row) for row in rows]
 
     def find_sections(self, name, limit=30):

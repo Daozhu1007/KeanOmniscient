@@ -353,7 +353,7 @@ class Store(CatalogQueries):
                          (now, requests, now, scan))
 
     def record_pulse(self, scan, scope, page, requests):
-        """Store one aggregate sample and emit an event for every changed counter.
+        """Store one aggregate pulse reading and emit an event for every changed counter.
 
         All three counters are comparable, including open+waitlist (previously a
         silent change), and the event count written to the scan is the number of

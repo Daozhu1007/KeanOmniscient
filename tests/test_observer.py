@@ -14,12 +14,12 @@ from unittest.mock import patch
 
 import omniscient
 from catalog import Catalog, CatalogError, Reply, number, utcnow
-from keanomniscient.samples import load_sample
 from keanomniscient.scheduler import run_channels
 from store import Store, CHANGE_FIELDS
-from verify import page, row
+from verify import page, pulse_page, row
 
 SCOPE = {"terms": ["2027SPW"], "subjects": ["CPS"], "locations": []}
+OTHER = {"terms": ["2027SP"], "subjects": ["CPS"], "locations": []}
 
 
 class ObserverTests(unittest.TestCase):
@@ -34,64 +34,100 @@ class ObserverTests(unittest.TestCase):
     def tearDown(self):
         self.request.assert_not_called()
 
-    def sample(self, name="cps"):
-        load_sample(self.db, name)
-        return Store(self.db)
+    def history(self):
+        """Two overlapping sweeps, a missing section and two aggregate pulses."""
+        store = Store(self.db)
+        t0 = "2026-12-01T16:06:30.000+00:00"
+        t1 = "2026-12-01T16:06:36.000+00:00"
+        first = [
+            row("1", t0, name="CPS*3320*W01", course="CPS*3320", title="Python Programming",
+                term="2027SPW", location="W", location_name="Wenzhou", available=0, enrolled=24,
+                capacity=24, waitlisted=0, status="Closed"),
+            row("2", t0, name="CPS*3320*W02", course="CPS*3320", title="Python Programming",
+                term="2027SPW", location="W", location_name="Wenzhou", available=1, enrolled=23,
+                capacity=24, waitlisted=0, status="Open"),
+            row("3", t0, name="CPS*4488*W01", course="CPS*4488", title="Computer Security",
+                term="2027SPW", location="W", location_name="Wenzhou", available=0, enrolled=20,
+                capacity=20, waitlisted=1, status="Waitlisted"),
+        ]
+        other = [row("4", t0, name="CPS*3320*01", course="CPS*3320", title="Python Programming",
+                     term="2027SP", available=0, enrolled=24, capacity=24, waitlisted=0, status="Closed")]
+        s1 = store.start(SCOPE)
+        seen = set()
+        store.record_page(s1, page(1, first), None, seen, 1)
+        store.finish(s1, [], 1, None, seen)
+        s2 = store.start(SCOPE)
+        seen = set()
+        baseline = store.baseline_ids(SCOPE, s2)
+        changed = [dict(first[0], observed_at=t1, available=1, enrolled=23, status="Open"),
+                   dict(first[1], observed_at=t1)]
+        store.record_page(s2, page(1, changed), baseline, seen, 1)
+        store.finish(s2, [], 1, baseline, seen)
+        s3 = store.start(OTHER)
+        seen = set()
+        store.record_page(s3, page(1, other), None, seen, 1)
+        store.finish(s3, [], 1, None, seen)
+        p1 = store.start(SCOPE, "pulse")
+        store.record_pulse(p1, SCOPE, pulse_page(t0, 3, 1, 1), 1)
+        p2 = store.start(SCOPE, "pulse")
+        store.record_pulse(p2, SCOPE, pulse_page(t1, 3, 2, 1), 1)
+        return store, (s1, s2, s3, p1, p2)
 
-    def test_samples_match_observations(self):
-        store = self.sample()
-        self.assertEqual(store.doctor()["counts"]["observations"], 428)
-        self.assertEqual(store.summary()["covered"], 272)
-        old = {r["section_id"]: r for r in store.frame(4)["sections"]}
-        new = {r["section_id"]: r for r in store.frame(12)["sections"]}
-        self.assertEqual((len(old), len(new)), (272, 156))
+    def test_events_match_observations(self):
+        store, scans = self.history()
+        s1, s2, s3, _, _ = scans
+        self.assertEqual(store.doctor()["counts"]["observations"], 6)
+        self.assertEqual(store.summary()["covered"], 3)
+        self.assertEqual(store.covered_open(), 2)
+        old = {r["section_id"]: r for r in store.frame(s1)["sections"]}
+        new = {r["section_id"]: r for r in store.frame(s2)["sections"]}
+        self.assertEqual((len(old), len(new)), (3, 2))
         actual = {sid: {k: [old[sid][k], record[k]] for k in CHANGE_FIELDS if old[sid][k] != record[k]}
                   for sid, record in new.items()}
         total, events = store.event_page()
-        self.assertEqual(total, 40)
-        self.assertEqual({e["section_id"]: e["changes"] for e in events},
-                         {sid: changes for sid, changes in actual.items() if changes})
-        self.assertTrue(all(e["previous_at"] == old[e["section_id"]]["observed_at"] for e in events))
-        self.assertEqual(store.event_page(kind="no_seats")[0], 5)
+        self.assertEqual(total, 2)
+        section_events = {e["section_id"]: e for e in events if "missing" not in e["tags"]}
+        self.assertEqual(section_events["1"]["changes"],
+                         {sid: changes for sid, changes in actual.items() if changes}["1"])
+        self.assertEqual(section_events["1"]["previous_at"], old["1"]["observed_at"])
+        self.assertEqual(store.event_page(kind="seats_returned")[0], 1)
         count, reopened = store.event_page(kind="seats_returned")
-        self.assertEqual(count, 2)
-        self.assertEqual({e["name"]: store.event_observation(e)["status"] for e in reopened},
-                         {"CPS*4488*01": "Open", "CPS*3498*01": "Waitlisted"})
-        self.assertTrue(all(e["changes"]["available"] == [0, 1] for e in reopened))
+        self.assertEqual(count, 1)
+        self.assertEqual(store.event_observation(reopened[0])["status"], "Open")
+        self.assertEqual(reopened[0]["changes"]["available"], [0, 1])
+        self.assertEqual(store.event_page(kind="missing")[0], 1)
         self.assertEqual(store.watchlist(), [])
 
     def test_pulse_is_independent(self):
-        store = self.sample("dec3")
-        self.assertEqual(store.doctor()["counts"]["observations"], 375)
-        self.assertEqual(store.summary()["covered"], 119)
-        self.assertEqual(store.covered_open(), 55)
-        self.assertEqual(store.latest_pulses()[0]["open_sections"], 119)
-        self.assertEqual(store.summary()["changes"], 1)
-        event, = store.events()
-        self.assertEqual(event["name"], "CPS*1032*W14")
-        self.assertEqual(event["changes"]["available"], [14, 15])
+        store, _ = self.history()
+        self.assertEqual(store.summary()["covered"], 3)
+        self.assertEqual(store.covered_open(), 2)
+        self.assertEqual(store.latest_pulses()[0]["open_sections"], 2)
+        pulse_events = [event for event in store.events(limit=20) if event["name"] == "SCOPE PULSE"]
+        self.assertEqual(len(pulse_events), 1)
+        self.assertIn("pulse_open_up", pulse_events[0]["tags"])
+        self.assertEqual(pulse_events[0]["changes"]["open_sections"], [1, 2])
 
     def test_search_and_filters(self):
-        store = self.sample()
+        store, _ = self.history()
         for name in ("CPS3320", "cps 3320", "CPS*3320", "CPS-3320"):
             count, results = store.latest(search=name)
-            self.assertEqual(count, 6)
+            self.assertEqual(count, 3)
             self.assertEqual({r["course"] for r in results}, {"CPS*3320"})
         self.assertEqual(store.latest(search="CPS-3320-W01")[0], 1)
-        self.assertEqual(store.latest(search="CPS*3320", term="2027SPW")[0], 4)
-        self.assertGreater(store.latest(search="Microcomputer Applications")[0], 0)
+        self.assertEqual(store.latest(search="CPS*3320", term="2027SPW")[0], 2)
+        self.assertEqual(store.latest(search="Computer Security")[0], 1)
         self.assertEqual(store.latest(search="%")[0], 0)
         self.assertEqual(store.event_page(search="_")[0], 0)
-        self.assertEqual(store.latest(search="31979")[1][0]["name"], "CPS*3320*01")
-        self.assertEqual(store.event_page(term="2027SPW")[0], 0)
-        self.assertEqual(store.event_page(since="2026-12-02")[0], 0)
-        self.assertEqual(store.event_page(kind="waitlist")[0], 11)
-        first = store.event_page(limit=10)[1]
-        other = store.event_page(limit=10, offset=10)[1]
-        self.assertEqual(first + other, store.event_page(limit=20)[1])
-        self.assertEqual(store.event_page(through=10)[0], 10)
+        self.assertIn("CPS*3320*01", [r["name"] for r in store.latest(search="4")[1]])
+        self.assertEqual(store.event_page(term="2027SPW")[0], 2)
+        self.assertEqual(store.event_page(since="2030-01-01")[0], 0)
+        self.assertEqual(store.event_page(kind="waitlist")[0], 0)
+        first = store.event_page(limit=1)[1]
+        other = store.event_page(limit=1, offset=1)[1]
+        self.assertEqual(first + other, store.event_page(limit=2)[1])
         self.assertEqual(store.event_page(watched=True)[0], 0)
-        entry = ("CPS*4488*01", "2027SP")
+        entry = ("CPS*4488*W01", "2027SPW")
         store.watch_add(*entry)
         added = store.watchlist()[0]["added_at"]
         store.watch_add(*entry)
@@ -205,18 +241,16 @@ class ObserverTests(unittest.TestCase):
                 result = exc.code
         return result, stdout.getvalue(), stderr.getvalue()
 
-    def test_offline_cli_isolation(self):
+    def test_cli_validation(self):
         for command in ("catalog", "observe", "collect", "pulse", "watch", "serve"):
             options = ["--term", "2027SPW"] if command in ("observe", "collect", "pulse") else []
             self.assertEqual(self.cli("--sample", command, *options)[0], 2)
+        self.assertEqual(self.cli("--sample-dec3")[0], 2)
+        self.assertEqual(self.cli("--offline")[0], 2)
         self.assertEqual(self.cli("--db", str(self.db), "--sample")[0], 2)
         self.assertEqual(self.cli("--lang", "invalid")[0], 2)
         self.assertIn("缺少必填参数", self.cli("--lang", "zh", "collect")[2])
-        self.assertIn("禁止采集", self.cli("--lang", "zh", "--sample", "observe")[2])
-        self.assertIn("离线样本", self.cli("--lang", "zh", "--sample", "term", "--once")[1])
-        self.assertIn("Changes 40", self.cli("--sample", "term", "--once")[1])
-        self.assertIn("OpenSections 119", self.cli("--sample-dec3", "term", "--once")[1])
-        self.assertEqual(json.loads(self.cli("--sample-dec3", "doctor")[1])["counts"]["events"], 1)
+        self.assertEqual(self.cli("--help")[0], 0)
         self.assertFalse(self.db.exists())
 
     def test_serial_schedule(self):
@@ -247,7 +281,8 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(snapshots[-1], {"sweep": 36, "watch": 29})
 
     def test_legacy_loopback_view(self):
-        store = self.sample()
+        store, scans = self.history()
+        s2 = scans[1]
         with ThreadingHTTPServer(("127.0.0.1", 0), omniscient.handler_for(store)) as server:
             worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
             worker.start()
@@ -265,11 +300,11 @@ class ObserverTests(unittest.TestCase):
 
                 for path in ("/", "/style.css", "/app.js"):
                     self.assertTrue(read(path))
-                self.assertEqual(len(read("/api/scans")["scans"]), 2)
-                self.assertEqual(read("/api/state")["sections"], 272)
-                self.assertEqual(len(read("/api/events")["events"]), 40)
-                self.assertEqual(len(read("/api/frame?scan=12")["sections"]), 156)
-                self.assertEqual(read("/api/history?scan=12&section=31979")[0]["section_id"], "31979")
+                self.assertEqual(len(read("/api/scans")["scans"]), 5)
+                self.assertEqual(read("/api/state")["sections"], 3)
+                self.assertEqual(len(read("/api/events")["events"]), 3)
+                self.assertEqual(len(read(f"/api/frame?scan={s2}")["sections"]), 2)
+                self.assertEqual(read(f"/api/history?scan={s2}&section=1")[0]["section_id"], "1")
             finally:
                 server.shutdown()
                 worker.join()

@@ -1,36 +1,96 @@
-# How a change reaches Activity
+# KeanOmniscient architecture
 
-[Home](../README.md) · [简体中文](architecture.zh.md)
+[Home](../README.md)
 
-A course can appear in several searches. KeanOmniscient uses the catalog's section ID to connect observations across searches. A scope is the sorted combination of term, subject and location codes. It determines which sweeps can be compared for coverage.
+KeanOmniscient watches the public KeanWISE section listing without signing in.
+The desktop client is a single PyQt6 window backed by a Qt worker thread that
+owns the asyncio loop, the HTTP session and every SQLite connection.
 
-## Interactive monitoring
+## Modules
 
-1. The [picker](../keanomniscient/screens.py) reads the public terms, searches by term and course number and checks the returned section names. Confirm saves selected sections and the term in a single transaction. The database keeps the numeric section identifiers internal.
-2. The [monitor](../keanomniscient/collector_ui.py) and picker share one guest session and take turns making requests. The monitor holds the collector lock while running. The default interval is five seconds. Batches, searches and retries respect the request spacing and persisted cooldown. Access refusal stops the monitor.
-3. The [catalog client](../catalog.py) requests up to 30 selected sections at a time using `sectionIds`. It checks pagination, identity and term. An older watch with only a name and term uses a unique local match or a targeted catalog lookup.
-4. The [store](../store.py) commits each batch to the existing observation and event tables. The first observation is a baseline. Later observations are compared with the most recent record for the same section. Multiple changes share one event. An omitted section keeps its previous values and is flagged as stale.
-5. The [terminal](../keanomniscient/tui.py) displays the selected sections and their most recent events by receipt time, newest first. Unchanged checks update the clock. Language and course selection can change during monitoring.
-
-The standalone `observe` command keeps its [scheduler](../keanomniscient/scheduler.py) for sweeps, aggregate pulses and name-based watch polling. The loopback web view continues to compare consecutive complete sweeps with identical scopes.
-
-## Standalone collector and snapshot metrics
-
-| Field | Interpretation |
+| File | Responsibility |
 | --- | --- |
-| Ever seen | Distinct section IDs in all retained observations, including partial runs. |
-| Covered | Union of the most recent complete sweep of each scope. A later confirmed absence takes precedence over an older overlapping result. Coverage can include old observations. |
-| Seen ≤30m | Distinct IDs observed in the last 30 minutes in any channel that records section data. Watch can refresh a section outside current sweep coverage. |
-| Has seats | A positive reported `Available` value. The summary counts covered sections. Seat filters exclude missing entries. |
-| Full / Unknown | A nonpositive count is full. A missing count stays unknown. The interface identifies unlimited sections separately. |
-| Status / Waitlist | The catalog's status string and count of people waiting. A section can show positive availability while its status remains `Waitlisted`. |
-| Pulse | Original scope counts and facets from the first results page. `OpenSections` and `OpenAndWaitlisted` have no guaranteed correspondence to section-level availability. |
-| Changes | Section events only. Aggregate Pulse changes remain in the underlying event log and can appear in run totals. |
+| `desktop.py` | Windowed entry point, dark theme, application icon and database path resolution. |
+| `keanomniscient/desktop/window.py` | Single-window presentation: table, controls, log, language switch, status timer and dialogs. |
+| `keanomniscient/desktop/dialogs.py` | Course picker (term list, search, selection across searches and terms) and paged section history. |
+| `keanomniscient/desktop/worker.py` | `ObserverThread`: one QThread running an asyncio command loop; bridges signals to the window. |
+| `keanomniscient/desktop/ui.py` | Shared labels, colours, table helpers and bilingual `Text` translator. |
+| `keanomniscient/desktop/log.py` | Append-only observation log with net-change formatting, copy, clear and auto-scroll. |
+| `keanomniscient/collector_ui.py` | `Monitor`: serial request gate, lookup operations, batch polling loop, persisted cooldown handling. |
+| `catalog.py` | Public catalog HTTP client: guest verification token, pagination, section search, targeted `sectionIds` batches, response normalization. |
+| `store.py` | SQLite schema and write path: observations, change events, scans, annotations, watchlist. |
+| `keanomniscient/queries.py` | Local read models used by the desktop app, CLI and web view. |
+| `omniscient.py` | CLI commands (`collect`, `pulse`, `watch`, `observe`, `doctor`, `catalog`, `serve`) and collector lock. |
 
-## Absence and time
+## Thread model
 
-**Listed** means the section appeared in a sweep after being absent from the preceding complete sweep of the same scope. **Missing** requires a completed sweep of that scope. An incomplete scan or an unsuccessful watch lookup cannot establish absence. A missing section keeps its older observations. A later observation clears the missing indication.
+1. The GUI thread owns only widgets and presentation state. It never performs
+   network or database work.
+2. `ObserverThread` starts one `QThread`. Its `run()` method calls
+   `asyncio.run(self._serve())`. Commands from the GUI arrive through a
+   `SimpleQueue` (`open`, `lookup`, `cancel`, `save`, `interval`, `history`,
+   `start`, `stop`, `close`). Results come back to the GUI thread as Qt signals.
+3. A search or poll request is executed with `asyncio.to_thread` inside
+   `Monitor.call`. The asyncio gate (`Monitor.gate`) keeps requests serial on one
+   shared `requests.Session`. A cancelled request is allowed to finish before the
+   gate, session or collector lock is released.
+4. `Monitor.run` holds the database `.lock` file for the whole monitoring
+   session, including waits and cooldowns. Searches while monitoring reuse the
+   active lock; searches while idle take it briefly.
+5. Stopping or closing signals `Event`s and wakes the monitor. The worker waits
+   for in-flight requests, stops the asyncio task, closes the session and only
+   then lets the window close.
 
-For an ordinary change, `previous_at` and `observed_at` are the two receipt times. `created_at` records the database write. A missing event uses the sweep finish time and retains the last successful receipt in `previous_at`. For older records the reader recovers the finish time from `created_at` without rewriting the event.
+## Monitoring workflow
 
-[User guide](guide.md) · [Worked examples](observations.md) · [Tests](testing.md)
+1. `CoursePicker.load_terms()` asks `Monitor.terms()` for the public term list
+   through `MonitorCatalog.terms()`.
+2. `CoursePicker.submit()` normalizes the query with `course_keyword()` and
+   sends a lookup. `MonitorCatalog.search()` applies term + subject or keyword
+   filters, validates every returned row and filters with `course_matches()`.
+3. Saving calls `Store.save_selection(rows, term)` in one transaction, storing
+   the section ID, section name, term and title in `watchlist`.
+4. `Monitor.loop()` reads the selection, splits it into batches of at most
+   `PAGE_SIZE` (30) sections, and calls `Monitor.poll()` for each batch.
+   `MonitorCatalog.section_batch()` sends one `sectionIds` request and validates
+   that the response contains exactly the requested sections and terms.
+5. `Monitor.poll()` opens a `watch` scan, writes normalized rows through
+   `Store.record_page()`, and finishes with `Store.finish()`. `record_page()`
+   compares each row with the newest stored observation for the same section
+   and inserts an event with changed fields, direction tags and an enrollment
+   delta. `finish()` records completed coverage; an omitted section is flagged
+   stale in the UI, not treated as absent.
+6. The worker emits `Batch` with the current rows, this batch's observations,
+   this batch's events, unavailable sections, check time and next deadline. The
+   window redraws the table and appends log lines via `ObservationLog.result()`.
+7. Failed requests persist `retry_at` in `scans`. `Monitor.cooldown()` reads the
+   newest deadline across all scans and pauses the loop; HTTP 403 (`halt=True`)
+   stops monitoring and is shown in the log.
+
+## Data model
+
+SQLite tables are created and migrated by `Store.__init__`:
+
+| Table | Key fields |
+| --- | --- |
+| `scans` | `id`, `scope` (JSON), `kind` (`sweep`/`pulse`/`watch`/`lookup`), `status`, `started_at`, `finished_at`, `requests`, `events`, `error`, `retry_at`, `heartbeat_at`. |
+| `observations` | One row per `(scan_id, section_id)`: `term`, `course`, `name`, `title`, `location`, `status`, `seat_counts` (`reported`/`unlimited`/`unavailable`), `enrolled`, `available`, `capacity`, `waitlisted`, `observed_at`. |
+| `events` | `scan_id`, `section_id`, `term`, `name`, `observed_at`, `previous_at`, `tags` (JSON), `changes` (JSON field → `[old, new]`), `delta`. |
+| `pulses` | Scope-level aggregate readings from the CLI `pulse` channel. |
+| `anomalies` | Suspicious numeric fields kept as `null` and recorded with a reason. |
+| `watchlist` | Selected sections: `name`, `term`, `added_at`, `target_id`, `term_label`, `course_title`. |
+| `monitor_settings` | `last_term` and `interval_seconds`. |
+
+## Error handling
+
+- `CatalogError` carries `retry_after` and `halt`. HTTP 403 and malformed
+  responses halt; 408/429/5xx and connection failures are transient and schedule
+  a cooldown of at least 300 seconds.
+- Invalid counters are stored as `null` with an anomaly instead of creating a
+  false change.
+- `CollectorBusy` is raised when another collector holds the database lock.
+- The worker catches exceptions per command and emits `failed(command, error)`.
+  The picker shows lookup/save errors inline; the main window writes them to
+  the observation log.
+- Partial responses keep prior values; only complete, validated batches are
+  committed as new observations.

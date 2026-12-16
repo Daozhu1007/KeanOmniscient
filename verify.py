@@ -1,10 +1,9 @@
-"""Offline checks for the observer and terminal workspace. Run: python verify.py
+"""Self-checks for the observer and store. Run: python verify.py
 
 Every check uses a temporary SQLite file and stubbed catalog replies; no network
 requests are made and no production data is touched.
 """
 
-from asyncio import run
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
@@ -44,41 +43,6 @@ def pulse_page(observed_at, items, opened, waitlisted):
     meta.update(total_items=items, total_pages=1, open_sections=opened,
                 open_and_waitlisted=waitlisted)
     return Page(1, [], {"observed_at": observed_at, "rtt_ms": 1, "page": 1, "rows": 0}, meta)
-
-
-async def verify_terminal(db, scope):
-    from keanomniscient.screens import CoursePicker
-    from keanomniscient.tui import Workspace
-
-    store = Store(db)
-    store.watch_add("A", "2027SPW")
-    app = Workspace(db)
-    store.fail(store.start(scope, kind="watch"), "429", 1, omniscient.retry_stamp(3600))
-    with patch("requests.Session.request", side_effect=AssertionError("Unexpected network")) as request:
-        async with app.run_test(size=(80, 24)) as pilot:
-            check("a saved selection focuses Start", app.focused is app.toggle)
-            check("selected changes show both values", "8 → 0" in app.query_one("#activity-rows").content.plain)
-            await pilot.press("tab", "enter")
-            check("open the picker", isinstance(app.screen, CoursePicker))
-            confirm = app.screen.query_one("#confirm")
-            check("picker fits an 80×24 terminal", 0 < confirm.region.height and confirm.region.bottom <= 24)
-            await pilot.press("escape")
-            check("opening during cooldown sends no requests", request.call_count == 0)
-            future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="milliseconds")
-            store.fail(store.start(scope, kind="watch"), "429", 1, future)
-            await pilot.press("enter")
-            await pilot.pause()
-            check("monitor honors global cooldown", app.state == "Cooldown", app.problem)
-            try:
-                with omniscient.collector_lock(db):
-                    check("monitor holds the database lock during cooldown", False)
-            except omniscient.CollectorBusy:
-                check("monitor holds the database lock during cooldown", True)
-            await pilot.press("ctrl+c")
-            await pilot.pause()
-            with omniscient.collector_lock(db):
-                check("stop releases the lock without bypassing cooldown",
-                      request.call_count == 0 and app.stop_request is None and store.retry_at() == future)
 
 
 def main():
@@ -196,7 +160,7 @@ def main():
         calls = []
 
         def fake_pulse(store_arg, catalog_arg, scope_arg, interval, *, emit):
-            check("observe uses the experiment pulse scope", scope_arg == scope)
+            check("observe uses the requested pulse scope", scope_arg == scope)
             observed.append(("pulse", catalog_arg, interval))
             return 0, interval
 
@@ -272,7 +236,6 @@ def main():
                   and rejected["requests"] == 1 and rejected["error"] == "Public catalog HTTP 403"
                   and bool(rejected["retry_at"]) == bool(headers))
 
-        run(verify_terminal(db, scope))
 
     print("all deterministic checks passed")
 

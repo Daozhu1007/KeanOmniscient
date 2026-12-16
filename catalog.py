@@ -26,12 +26,17 @@ ADVANCED_SEARCH = ORIGIN + "/Student/Courses/GetCatalogAdvancedSearch"
 PAGE_SIZE = 30
 DEFAULT_REQUEST_GAP_SECONDS = 5.0
 MIN_REQUEST_GAP_SECONDS = 1.0
+SUBJECT_CODE = r"[A-Z]{2,10}"
 
 
 def course_keyword(value):
     """Convert the forms shown in KeanWISE and on a timetable to catalog spelling."""
-    match = re.fullmatch(r"([A-Z]{2,10})?[ *-]*(\d{3,5})(?:[ *-]+([A-Z0-9]+)|([A-Z][A-Z0-9]*))?",
-                         value.strip().upper())
+    value = value.strip().upper()
+    if re.fullmatch(SUBJECT_CODE, value):
+        return value
+    match = re.fullmatch(
+        rf"({SUBJECT_CODE})?"
+        r"[ *-]*(\d{3,5})(?:[ *-]+([A-Z0-9]+)|([A-Z][A-Z0-9]*))?", value)
     if not match:
         return ""
     subject, number, section, suffix = match.groups()
@@ -39,6 +44,9 @@ def course_keyword(value):
 
 
 def course_matches(row, keyword):
+    """Match a normalized keyword against the subject, course or full section name."""
+    if re.fullmatch(SUBJECT_CODE, keyword):
+        return row["course"].partition("*")[0].upper() == keyword
     parts = keyword.split("*")
     numbered = parts[0].isdecimal()
     field = "course" if len(parts) == (1 if numbered else 2) else "name"
@@ -447,9 +455,16 @@ class MonitorCatalog(Catalog):
         return list(reversed(terms.items()))
 
     def search(self, term, keyword):
+        keyword = (keyword or "").strip()
         if not term or not keyword:
-            raise ValueError("A term and course number are required")
-        scope = {"terms": [term], "subjects": [], "locations": [], "keyword": keyword}
+            raise ValueError("A term and a search query are required")
+        # Legacy watches can contain literal section names outside the picker syntax.
+        keyword = course_keyword(keyword) or keyword
+        scope = {"terms": [term], "subjects": [], "locations": []}
+        if re.fullmatch(SUBJECT_CODE, keyword):
+            scope["subjects"] = [keyword]
+        else:
+            scope["keyword"] = keyword
         return [row for page in self.iter_pages(scope, headers=self.session_headers())
                 for row in page.rows if course_matches(row, keyword)]
 

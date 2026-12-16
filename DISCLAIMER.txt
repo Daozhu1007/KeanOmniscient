@@ -1,0 +1,9 @@
+KeanOmniscient is an independent observer for the public KeanWISE course
+catalog. It reads public section listings without signing in and never
+registers you for a class.
+
+Use it responsibly and follow your institution's rules on automated
+requests. The catalog determines eligibility, seat availability and the
+final registration outcome.
+
+The software is provided as is, without warranty.

@@ -15,7 +15,6 @@ from keanomniscient.collector_ui import Monitor
 from keanomniscient.queries import parse_time
 from omniscient import collector_lock
 from store import Store
-from terminal import Snapshot
 from verify import page, row
 
 
@@ -49,6 +48,12 @@ class MonitorTests(TestCase):
         self.request.assert_not_called()
 
     def test_keyword_and_numeric_course_search(self):
+        self.assertEqual(course_keyword(" cps "), "CPS")
+        self.assertEqual(course_keyword("MATH"), "MATH")
+        self.assertTrue(course_matches(choice(1), "CPS"))
+        self.assertFalse(course_matches(choice(1), "CP"))
+        self.assertFalse(course_matches(choice(1), "MATH"))
+        self.assertFalse(course_keyword("CPS*"))
         for value in ("CPS 3320", "cps3320", "CPS*3320", "CPS-3320"):
             self.assertEqual(course_keyword(value), "CPS*3320")
         for value in ("CPS*3320*W01", "cps-3320-w01", "CPS3320W01"):
@@ -57,6 +62,43 @@ class MonitorTests(TestCase):
         self.assertFalse(course_matches(choice(1), "1"))
         self.assertFalse(course_matches(choice(1), "CPS*3320*W02"))
         self.assertFalse(course_keyword("  "))
+
+    def test_subject_filter_on_every_page_and_across_terms(self):
+        client = MonitorCatalog()
+        self.addCleanup(client.close)
+        client.guest_headers = Mock(return_value={"guest": "test"})
+        last = listing([31], total=31, index=2)
+        last["Sections"][0].update(CourseName="CPS*4488", SectionNameDisplay="CPS*4488*W01")
+        math = listing([32])
+        math["Sections"][0].update(TermId="2027SP", CourseName="MATH*1010", SectionNameDisplay="MATH*1010*01")
+        client.request = Mock(side_effect=[
+            reply(listing(range(1, 31), total=31)), reply(last), reply(math),
+        ])
+        found = client.search("2027SPW", " cps ")
+        self.assertEqual([r["section_id"] for r in found], [str(i) for i in range(1, 32)])
+        other, = client.search("2027SP", "MATH")
+        self.assertEqual((other["term"], other["course"]), ("2027SP", "MATH*1010"))
+        queries = [call.kwargs["json"] for call in client.request.call_args_list]
+        self.assertEqual([(q["terms"], q["subjects"], q["pageNumber"]) for q in queries], [
+            (["2027SPW"], ["CPS"], 1), (["2027SPW"], ["CPS"], 2), (["2027SP"], ["MATH"], 1),
+        ])
+        for query in queries:
+            self.assertNotIn("keyword", query)
+
+    def test_exact_queries_filter_other_numbers_subjects_and_sections(self):
+        client = MonitorCatalog()
+        self.addCleanup(client.close)
+        client.guest_headers = Mock(return_value={"guest": "test"})
+        mixed = listing([1, 2, 3, 4])
+        mixed["Sections"][2].update(CourseName="MATH*3320", SectionNameDisplay="MATH*3320*W01")
+        mixed["Sections"][3].update(CourseName="CPS*33201", SectionNameDisplay="CPS*33201*W01")
+        client.request = Mock(return_value=reply(mixed))
+        for query, ids in (("3320", ["1", "2", "3"]), ("CPS3320", ["1", "2"]), ("CPS*3320*W01", ["1"])):
+            rows = client.search("2027SPW", query)
+            self.assertEqual([r["section_id"] for r in rows], ids)
+            criteria = client.request.call_args.kwargs["json"]
+            self.assertEqual(criteria["keyword"], course_keyword(query))
+            self.assertEqual(criteria["subjects"], [])
 
     def test_guest_session_pagination_and_exact_ids(self):
         client = MonitorCatalog()
@@ -215,8 +257,6 @@ class MonitorTests(TestCase):
         async def run():
             with self.assertRaisesRegex(CatalogError, "connection failed"):
                 await monitor.terms(Event())
-            self.assertIn("Search", "\n".join(Snapshot(self.path).frame()))
-            self.assertIn("查找", "\n".join(Snapshot(self.path, lang="zh").frame()))
             self.assertTrue(monitor.cooldown())
             # Advance the saved deadline after the monitor enters its cooldown.
             async def expire(seconds):

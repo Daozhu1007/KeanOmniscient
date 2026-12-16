@@ -12,7 +12,6 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
-from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
 
@@ -127,6 +126,9 @@ def collect_round(store, catalog, scope, interval, *, emit=report):
         emit(f"  saved {len(rows)} sections / {len(pages)} pages / {events + missing} events"
              + (f" / {len(anomalies)} anomalies" if anomalies else ""))
         return 0, interval
+    except InterruptedError:
+        store.cancel(scan, catalog.requests - initial_requests)
+        raise
     except CatalogError as exc:
         delay = failure_delay(interval, exc)
         retry_at = retry_stamp(delay) if (not exc.halt or exc.retry_after) else None
@@ -166,7 +168,7 @@ def collect(store, catalog, args):
 
 
 def pulse_round(store, catalog, scope, interval, *, emit=report):
-    """One aggregate sample. Returns (failed, next delay)."""
+    """One aggregate pulse reading. Returns (failed, next delay)."""
     scan = store.start(scope, kind="pulse")
     initial_requests = catalog.requests
     try:
@@ -178,6 +180,9 @@ def pulse_round(store, catalog, scope, interval, *, emit=report):
              f"open={meta['open_sections']} open+waitlist={meta['open_and_waitlisted']} "
              f"rtt={page.timing['rtt_ms']}ms events={events} requests={requests}")
         return 0, interval
+    except InterruptedError:
+        store.cancel(scan, catalog.requests - initial_requests)
+        raise
     except CatalogError as exc:
         delay = failure_delay(interval, exc)
         retry_at = retry_stamp(delay) if (not exc.halt or exc.retry_after) else None
@@ -223,6 +228,9 @@ def watch_round(store, catalog, interval, *, emit=report):
         emit(f"watch {scan} - {found}/{len(entries)} sections / {events} events / "
              f"{anomalies} anomalies / {requests} requests")
         return 0, interval
+    except InterruptedError:
+        store.cancel(scan, catalog.requests - initial_requests)
+        raise
     except CatalogError as exc:
         delay = failure_delay(interval, exc)
         retry_at = retry_stamp(delay) if (not exc.halt or exc.retry_after) else None
@@ -411,20 +419,14 @@ def arguments():
             super().error(message)
 
     parser = LocalParser(description="KeanOmniscient public course catalog observer",
-                                     epilog="Run without a command to open the interactive workspace.")
+                                     epilog="Use a command to collect or inspect catalog data.")
     parser.add_argument("--lang", choices=("en", "zh"), default="en", help="interface language")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--db", type=Path, help=t("local SQLite database"))
-    source.add_argument("--sample", action="store_const", const="cps",
-                        help=t("open the bundled CPS history offline in a temporary database"))
-    source.add_argument("--sample-dec3", action="store_const", const="dec3", dest="sample",
-                        help=t("open the independent December 3 experiment offline"))
     commands = parser.add_subparsers(dest="command")
     serve = commands.add_parser("serve", help=t("open the legacy loopback-only web view"))
     serve.add_argument("--port", type=int, default=8765)
     commands.add_parser("catalog", help=t("list publicly searchable terms, subjects and locations"))
-    terminal = commands.add_parser("term", help=t("open the interactive workspace"))
-    terminal.add_argument("--once", action="store_true", help="print one plain-text frame and exit")
 
     def scope_args(command, interval=900):
         command.add_argument("--term", dest="terms", action="append", required=True, type=code)
@@ -466,8 +468,6 @@ def arguments():
                 if not name.strip():
                     parser.error(t("Enter the section name as it appears in the catalog."))
                 setattr(args, option, name.strip().upper())
-    if args.sample and args.command not in (None, "term", "doctor"):
-        parser.error("Samples only support the workspace, term and doctor. Collection is disabled.")
     if args.command in ("collect", "pulse", "watch"):
         if args.rounds < 0 or args.interval < 1:
             parser.error("--rounds must be nonnegative and --interval must be positive")
@@ -480,6 +480,9 @@ def arguments():
             parser.error(str(exc))
     if args.command == "serve" and not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
+    if args.command is None:
+        parser.print_help()
+        raise SystemExit(0)
     return args
 
 
@@ -493,13 +496,6 @@ def main():
 
 
 def run_command(args):
-    if args.sample:
-        from keanomniscient.samples import load_sample
-
-        with TemporaryDirectory(prefix="kean-") as folder:
-            args.db = Path(folder) / (args.sample + ".sqlite3")
-            load_sample(args.db, args.sample)
-            return dispatch(args)
     args.db = (args.db or default_db()).expanduser().resolve()
     return dispatch(args)
 
@@ -511,9 +507,6 @@ def dispatch(args):
             print(f"{Translator(args.lang)('KeanOmniscient web view')} - http://127.0.0.1:{args.port}", flush=True)
             server.serve_forever()
         return 0
-    if args.command in (None, "term"):
-        from terminal import main as terminal_main
-        return terminal_main(args.db, once=getattr(args, "once", False), lang=args.lang, sample=bool(args.sample))
     store = Store(args.db)
     if args.command == "doctor":
         print(json.dumps(store.doctor(repair=args.repair), indent=2, ensure_ascii=False))

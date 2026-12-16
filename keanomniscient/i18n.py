@@ -6,8 +6,6 @@ ZH = {
     "KeanOmniscient public course catalog observer": "KeanOmniscient 公开课程目录观测终端",
     "Run without a command to open the interactive workspace.": "省略子命令即可打开交互终端。",
     "interface language": "界面语言", "local SQLite database": "本地 SQLite 数据库",
-    "open the bundled CPS history offline in a temporary database": "在临时库中离线查看 CPS 历史样本",
-    "open the independent December 3 experiment offline": "离线查看 12 月 3 日的独立实验",
     "open the legacy loopback-only web view": "打开本机只读网页",
     "list publicly searchable terms, subjects and locations": "列出可查询的学期、学科和地点",
     "open the interactive workspace": "打开交互终端", "print one plain-text frame and exit": "输出一次纯文本快照后退出",
@@ -27,7 +25,7 @@ ZH = {
     "observe: watchlist is empty, watch channel disabled": "关注列表为空，本次未启用轮询",
     "observe needs at least one enabled channel": "至少需要一个可用的采集通道",
     "Sections": "教学班", "Courses": "课程", "Activity": "动态", "Collector": "采集",
-    "Changes": "变化", "Coverage": "覆盖范围", "Offline sample": "离线样本",
+    "Changes": "变化", "Coverage": "覆盖范围",
     "Ready": "就绪", "Starting": "启动中", "Running": "监控中", "Stopping": "停止中",
     "Stopped": "已停止", "Cooldown": "冷却中", "Start": "开始", "Stop": "停止",
     "Edit Courses": "编辑课程", "Select Courses": "选择课程", "Search": "查找",
@@ -87,8 +85,6 @@ ZH = {
     "No changes yet": "暂无变化", "Seat counts from sections": "逐班余位统计",
     "Public catalog HTTP": "公开目录 HTTP", "Catalog connection failed": "目录连接失败",
     "Catalog search error": "目录搜索错误", "Retry": "重试", "Never": "从未",
-    "Samples only support the workspace, term and doctor. Collection is disabled.":
-        "样本只支持终端、term 和 doctor，已禁止采集。",
     "KeanOmniscient web view": "KeanOmniscient 只读网页",
 }
 

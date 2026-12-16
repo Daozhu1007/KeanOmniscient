@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "keanomniscient"
-version = "0.3.0"
-description = "Track changes in the public KeanWISE course catalog from a bilingual terminal"
+version = "1.0.0"
+description = "Track changes in the public KeanWISE course catalog"
 readme = "README.md"
 requires-python = ">=3.10"
 dynamic = ["dependencies"]
@@ -14,12 +14,13 @@ dynamic = ["dependencies"]
 keanomniscient = "omniscient:cli"
 
 [tool.setuptools]
-py-modules = ["omniscient", "catalog", "store", "terminal"]
-packages = ["keanomniscient"]
+py-modules = ["omniscient", "catalog", "store"]
+packages = ["keanomniscient", "keanomniscient.desktop"]
 include-package-data = false
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.package-data]
-keanomniscient = ["*.tcss", "web/*", "samples/*.json"]
+keanomniscient = ["web/*"]
+"keanomniscient.desktop" = ["*.ico"]

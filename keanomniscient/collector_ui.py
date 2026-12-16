@@ -6,7 +6,7 @@ from threading import Event
 from time import monotonic
 
 from catalog import CatalogError, MonitorCatalog, PAGE_SIZE
-from omniscient import collector_lock, failure_delay, retry_stamp
+from omniscient import CollectorBusy, collector_lock, failure_delay, observe, retry_stamp
 from .queries import parse_time
 
 
@@ -21,6 +21,8 @@ class Monitor:
         self.denied = None
         self.term_cache = []
         self.closing = Event()
+        self.last_batch_id = None
+        self.next_check = None
 
     def reschedule(self):
         self.cancel_batch.set()
@@ -95,6 +97,28 @@ class Monitor:
     async def search(self, term, keyword, cancel):
         return await self.lookup(cancel, self.catalog.search, term, keyword)
 
+    async def run_plan(self, plan, stop):
+        """Give the CLI scheduler exclusive use of the same paced guest client."""
+        def collect():
+            try:
+                return observe(self.store, self.catalog, plan, pause=self.catalog.pause,
+                               emit=lambda message: None)
+            except CollectorBusy as error:
+                # CollectorBusy derives from SystemExit in the CLI. A child
+                # asyncio task must not propagate SystemExit to the event loop.
+                raise CatalogError(str(error)) from error
+
+        async with self.gate:
+            try:
+                if await self.call(stop, collect):
+                    raise CatalogError("At least one channel is required")
+            except InterruptedError:
+                if not stop.is_set():
+                    raise
+            finally:
+                # Sweeps replace guest cookies. The next picker must renew its token.
+                self.catalog.headers = None
+
     def poll(self, entries):
         """Persist one batch. A partial response is not evidence that a class disappeared."""
         scope = {"terms": sorted({row["term"] for row in entries}), "subjects": [], "locations": []}
@@ -116,6 +140,7 @@ class Monitor:
             requests = self.catalog.requests - before
             changes = self.store.record_page(scan, page, None, seen, requests) if page else 0
             self.store.finish(scan, [page.timing] if page else [], requests, None, seen, rows_total=len(entries))
+            self.last_batch_id = scan
             missing = {(r["name"], r["term"]) for r in entries} - {
                 (r["name"], r["term"]) for r in resolved if r["section_id"] in seen}
             return page.timing["observed_at"] if page else None, missing, changes
@@ -167,6 +192,7 @@ class Monitor:
                 await self.wait((deadline - datetime.now(timezone.utc)).total_seconds())
                 continue
             started = monotonic()
+            self.next_check = None
             rows = self.store.monitor_courses()
             if not rows:
                 return
@@ -191,10 +217,13 @@ class Monitor:
                 unavailable.update(missing)
                 if self.wake.is_set():
                     unavailable.intersection_update((r["name"], r["term"]) for r in self.store.monitor_courses())
+                elif offset + PAGE_SIZE >= len(rows):
+                    _, interval = self.store.monitor_settings()
+                    self.next_check = max(started + interval, self.catalog.last_request + self.catalog.gap)
                 notify("Running", checked=checked, unavailable=unavailable.copy(), changed=bool(changes),
                        problem="Some sections were not returned. Last known values shown." if unavailable else "")
             else:
                 if stop.is_set():
                     return
-                _, interval = self.store.monitor_settings()
-                await self.wait(interval - (monotonic() - started))
+                if self.next_check is not None:
+                    await self.wait(self.next_check - monotonic())

@@ -1,1 +1,1 @@
-"""KeanOmniscient's interactive terminal workspace."""
+"""KeanOmniscient public course catalog observer."""
